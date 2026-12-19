@@ -1,13 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cornix;
+mod tray;
 
 use cornix::CornixStatus;
 use iced::time::{self, Duration};
 use iced::widget::{button, column, container, progress_bar, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Theme};
+use iced::window::{self, Mode};
+use iced::{
+    Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Task, Theme,
+};
+use std::time::Instant;
+use tray::{TrayAction, TrayController};
 
 const POLL_INTERVAL_SECS: u64 = 3;
+const TRAY_TICK_MS: u64 = 120;
 
 const COLOR_OK: Color = Color::from_rgb(0.28, 0.84, 0.56);
 const COLOR_WARN: Color = Color::from_rgb(0.95, 0.72, 0.28);
@@ -17,8 +24,10 @@ const COLOR_CARD_BG: Color = Color::from_rgb(0.14, 0.16, 0.22);
 const COLOR_CARD_BORDER: Color = Color::from_rgb(0.22, 0.25, 0.34);
 
 fn main() -> iced::Result {
+    let args: Vec<String> = std::env::args().collect();
+
     // CLI inspection mode: `cornix-health --dump` prints current status and exits.
-    if std::env::args().any(|a| a == "--dump") {
+    if args.iter().any(|a| a == "--dump") {
         let s = cornix::read_status();
         println!("usb_connected: {}", s.usb_connected);
         println!("usb_instance:  {:?}", s.usb_instance);
@@ -34,41 +43,152 @@ fn main() -> iced::Result {
         return Ok(());
     }
 
-    iced::application(App::new, App::update, App::view)
-        .title("Cornix Health")
-        .theme(Theme::TokyoNight)
-        .default_font(Font::with_name("Yu Gothic UI"))
-        .window_size(Size::new(400.0, 320.0))
-        .subscription(App::subscription)
-        .run()
+    let start_visible = args.iter().any(|a| a == "--show");
+
+    iced::application(
+        move || App::new(start_visible),
+        App::update,
+        App::view,
+    )
+    .title("Cornix Health")
+    .theme(Theme::TokyoNight)
+    .default_font(Font::with_name("Yu Gothic UI"))
+    .window(window::Settings {
+        size: Size::new(400.0, 330.0),
+        visible: start_visible,
+        exit_on_close_request: false,
+        ..Default::default()
+    })
+    .subscription(App::subscription)
+    .run()
 }
 
 struct App {
     status: CornixStatus,
+    tray: Option<TrayController>,
+    tray_error: Option<String>,
+    window_visible: bool,
+    window_id: Option<window::Id>,
+    last_refresh: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Message {
+    Tick,
     Refresh,
+    WindowIdResolved(Option<window::Id>),
+    CloseRequested(window::Id),
+    ToggleWindow,
+    Quit,
 }
 
 impl App {
-    fn new() -> Self {
-        Self {
-            status: cornix::read_status(),
+    fn new(start_visible: bool) -> (Self, Task<Message>) {
+        let status = cornix::read_status();
+        let (tray, tray_error) = match TrayController::new(&status) {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(e)),
+        };
+
+        let app = Self {
+            status,
+            tray,
+            tray_error,
+            window_visible: start_visible,
+            window_id: None,
+            last_refresh: Instant::now(),
+        };
+
+        (app, window::oldest().map(Message::WindowIdResolved))
+    }
+
+    fn refresh_now(&mut self) {
+        self.status = cornix::read_status();
+        self.last_refresh = Instant::now();
+        if let Some(tray) = &mut self.tray {
+            tray.update(&self.status);
         }
     }
 
-    fn update(&mut self, message: Message) {
+    fn hide_window(&mut self, id: window::Id) -> Task<Message> {
+        self.window_visible = false;
+        window::set_mode(id, Mode::Hidden)
+    }
+
+    fn show_window(&mut self, id: window::Id) -> Task<Message> {
+        self.window_visible = true;
+        self.refresh_now();
+        Task::batch([window::set_mode(id, Mode::Windowed), window::gain_focus(id)])
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::WindowIdResolved(id) => {
+                self.window_id = id;
+                Task::none()
+            }
             Message::Refresh => {
-                self.status = cornix::read_status();
+                self.refresh_now();
+                Task::none()
+            }
+            Message::Tick => {
+                if self.last_refresh.elapsed() >= Duration::from_secs(POLL_INTERVAL_SECS) {
+                    self.refresh_now();
+                }
+
+                let actions = self
+                    .tray
+                    .as_ref()
+                    .map(TrayController::poll_actions)
+                    .unwrap_or_default();
+
+                let mut tasks = Vec::new();
+                for action in actions {
+                    match action {
+                        TrayAction::ToggleWindow => tasks.push(self.update(Message::ToggleWindow)),
+                        TrayAction::Refresh => self.refresh_now(),
+                        TrayAction::Quit => tasks.push(self.update(Message::Quit)),
+                    }
+                }
+                Task::batch(tasks)
+            }
+            Message::CloseRequested(id) => {
+                self.window_id = Some(id);
+                // Keep resident in tray when a tray icon is active; otherwise exit normally.
+                if self.tray.is_some() {
+                    self.hide_window(id)
+                } else {
+                    window::close(id)
+                }
+            }
+            Message::ToggleWindow => {
+                if let Some(id) = self.window_id {
+                    if self.window_visible {
+                        self.hide_window(id)
+                    } else {
+                        self.show_window(id)
+                    }
+                } else {
+                    window::oldest().map(Message::WindowIdResolved)
+                }
+            }
+            Message::Quit => {
+                // Drop tray icon cleanly before exiting
+                self.tray = None;
+                if let Some(id) = self.window_id {
+                    window::close(id)
+                } else {
+                    iced::exit()
+                }
             }
         }
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        time::every(Duration::from_secs(POLL_INTERVAL_SECS)).map(|_| Message::Refresh)
+        Subscription::batch([
+            time::every(Duration::from_millis(TRAY_TICK_MS)).map(|_| Message::Tick),
+            window::close_requests().map(Message::CloseRequested),
+        ])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -162,9 +282,9 @@ impl App {
             .spacing(8),
         );
 
-        // Footer (Layer note + MAC / error)
+        // Footer
         let mut footer_items = column![
-            text("現在レイヤー: 未対応（純正 V1.12 は PC 通知なし）")
+            text("× ボタンでトレイに収納 / 左クリックで表示切替")
                 .size(11)
                 .color(COLOR_MUTED),
         ]
@@ -181,6 +301,11 @@ impl App {
 
         if let Some(err) = &s.probe_error {
             footer_items = footer_items.push(text(format!("エラー: {err}")).size(11).color(COLOR_ERR));
+        }
+
+        if let Some(err) = &self.tray_error {
+            footer_items =
+                footer_items.push(text(format!("トレイエラー: {err}")).size(11).color(COLOR_ERR));
         }
 
         container(

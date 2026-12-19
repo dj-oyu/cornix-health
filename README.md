@@ -1,6 +1,6 @@
 # cornix-health
 
-Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（RMK V1.12 / nRF52840）向けの軽量ヘルスモニタです。
+Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（RMK V1.12 / nRF52840）向けの軽量トレイ常駐ヘルスモニタです。
 
 ## 目的 / ロードマップ
 
@@ -9,9 +9,15 @@ Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（R
 - [x] BLE 接続状態・バッテリー残量（`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`）・最終更新時刻を表示
 - [x] 定期更新（`iced::time::every` の `Subscription`、3秒間隔）
 - [x] `--dump` CLI 確認モード
-- [ ] タスクトレイ常駐（`tray-icon`）
-- [ ] （将来・任意）`RegisterHotKey` で `F13`〜`F24` のみを受け取る手動レイヤー表示
+- [x] タスクトレイ常駐起動（`tray-icon`）— 左クリックで表示切替、右クリックで「表示 / 隠す・今すぐ更新・終了」、`×` でトレイに収納
 - [ ] （将来・ファームウェア改修時）RMK の `LayerChangeEvent` を Raw HID で受信表示
+
+## トレイアイコンの色
+
+- **青**: USB 接続中（BLE 切断）
+- **緑**: BLE 接続中（リアルタイム残量取得可）
+- **黄**: バッテリー残量 20% 未満
+- **灰**: USB / BLE ともに未接続
 
 ## 判明している制約（実機確認済み）
 
@@ -21,11 +27,12 @@ Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（R
 ## ビルド・実行
 
 ```sh
+# タスクトレイ起動（ウィンドウ非表示で常駐）
 cargo run
-```
 
-GUI を開かずに現在値だけ確認する場合:
+# 起動直後にウィンドウを表示する
+cargo run -- --show
 
-```sh
+# GUI を開かずに現在値だけ確認
 cargo run -- --dump
 ```
