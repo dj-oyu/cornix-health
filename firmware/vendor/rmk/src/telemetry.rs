@@ -45,6 +45,9 @@ pub fn set_central_delay_ms(ms: u8) {
 /// Route a local key event through the central de-skew FIFO when running on the central half.
 pub async fn send_local_key_event(event: KeyboardEvent) {
     if IS_CENTRAL.load(Ordering::Acquire) {
+        if event.pressed {
+            crate::cornix_led::prewake_rail();
+        }
         let delay = get_central_delay_ms();
         let due = Instant::now() + Duration::from_millis(delay as u64);
         LEFT_DELAY_CHANNEL.send((due, event)).await;

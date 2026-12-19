@@ -31,8 +31,8 @@ const REVERSE_RIGHT_ORDER: bool = false;
 
 const BT_SHOW_MS: u64 = 2500;
 const USB_SHOW_MS: u64 = 2000;
-const POWER_OFF_IDLE_MS: u64 = 1000;
-const POWER_UP_SETTLE_MS: u64 = 30;
+const POWER_OFF_IDLE_MS: u64 = 15_000;
+const POWER_UP_SETTLE_MS: u64 = 5;
 
 // Colors (kept tasteful & battery-friendly on WS2812B: max ~32/255)
 const COLOR_OFF: [u8; 3] = [0, 0, 0];
@@ -65,6 +65,14 @@ static LED_FLAGS: AtomicU8 = AtomicU8::new(LED_FLAGS_ALL);
 static LOCAL_LED0: AtomicU32 = AtomicU32::new(0);
 static LOCAL_LED1: AtomicU32 = AtomicU32::new(0);
 static LOCAL_LED_SIGNAL: Signal<RawMutex, ()> = Signal::new();
+static PREWAKE_RAIL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn prewake_rail() {
+    if (LED_FLAGS.load(Ordering::Acquire) & LED_FLAG_MOD) != 0 && LED_BRIGHTNESS.load(Ordering::Acquire) > 0 {
+        PREWAKE_RAIL.store(true, Ordering::Release);
+        LOCAL_LED_SIGNAL.signal(());
+    }
+}
 
 // Packed right-half LEDs queued for BLE split sync
 static RIGHT_LED0: AtomicU32 = AtomicU32::new(0);
@@ -304,6 +312,26 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                     last_sent = target;
                 }
                 LOCAL_LED_SIGNAL.wait().await;
+            } else if PREWAKE_RAIL.swap(false, Ordering::AcqRel) {
+                // Warm up the WS2812 power rail during debounce/de-skew so modifier LEDs light instantly
+                if !rail_on {
+                    set_gpio_high_output(power_pin);
+                    rail_on = true;
+                    last_sent = [COLOR_OFF, COLOR_OFF];
+                }
+                pending_off = true;
+                match select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(POWER_OFF_IDLE_MS)).await {
+                    Either::First(()) => continue,
+                    Either::Second(()) => {
+                        if !(is_left && crate::telemetry::is_usb_configured()) {
+                            disable_spim3();
+                            set_gpio_low_output(data_pin);
+                            set_gpio_low_output(power_pin);
+                            rail_on = false;
+                            pending_off = false;
+                        }
+                    }
+                }
             } else if rail_on {
                 if last_sent != [COLOR_OFF, COLOR_OFF] {
                     send_ws2812_spim3(data_pin, [COLOR_OFF, COLOR_OFF]);
@@ -311,15 +339,22 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                     pending_off = true;
                 }
                 if pending_off {
+                    // On USB, keep the left LED rail energized so modifier LEDs always respond in 0ms
+                    if is_left && crate::telemetry::is_usb_configured() {
+                        LOCAL_LED_SIGNAL.wait().await;
+                        continue;
+                    }
                     match select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(POWER_OFF_IDLE_MS)).await {
                         Either::First(()) => continue,
                         Either::Second(()) => {
-                            // Cut EXT_POWER rail completely after idle timeout
-                            disable_spim3();
-                            set_gpio_low_output(data_pin);
-                            set_gpio_low_output(power_pin);
-                            rail_on = false;
-                            pending_off = false;
+                            if !(is_left && crate::telemetry::is_usb_configured()) {
+                                // Cut EXT_POWER rail completely after idle timeout
+                                disable_spim3();
+                                set_gpio_low_output(data_pin);
+                                set_gpio_low_output(power_pin);
+                                rail_on = false;
+                                pending_off = false;
+                            }
                         }
                     }
                 } else {
