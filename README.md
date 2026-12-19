@@ -10,7 +10,8 @@ Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（R
 - [x] 定期更新（`iced::time::every` の `Subscription`、3秒間隔）
 - [x] `--dump` CLI 確認モード
 - [x] タスクトレイ常駐起動（`tray-icon`）— 左クリックで表示切替、右クリックで「表示 / 隠す・今すぐ更新・終了」、`×` でトレイに収納
-- [ ] （将来・ファームウェア改修時）RMK の `LayerChangeEvent` を Raw HID で受信表示
+- [x] 専用分割キーボードアイコン（`.exe` 埋め込み / ウィンドウ / 動的カラートレイ）
+- [ ] （将来・ファームウェア改修時）左右個別バッテリー残量（`L`/`R`）・RMK の `LayerChangeEvent` 受信表示
 
 ## トレイアイコンの色
 
@@ -22,6 +23,7 @@ Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（R
 ## 判明している制約（実機確認済み）
 
 - **USB モード中は PC との BLE 接続が切れる**ため、BLE バッテリー残量は最後に接続していた時のキャッシュ値になります（USB 接続中の充電で残量が上がることは確認済み）。
+- 純正 V1.12 ファームウェアは **BLE `Battery Service (0x180F)` / `0x2A19` を 1 本のみ公開** しており（RMK の `Peripheral Battery Service` `061686b6-...` も未搭載）、右ハーフ個別の残量は PC から取得できません。
 - 純正 V1.12 ファームウェアは **`LayerChangeEvent` を内部バスのみで扱っており、USB/BLE 経由で PC へ通知する機能は未搭載**です。
 
 ## ビルド・実行

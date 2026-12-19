@@ -1,6 +1,7 @@
 //! System tray icon & context menu wrapper built on `tray-icon`.
 
 use crate::cornix::CornixStatus;
+use crate::icon;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -144,55 +145,14 @@ fn build_tooltip(status: &CornixStatus) -> String {
     format!("Cornix Health\nUSB: {usb} / BLE: {ble}\nバッテリー: {bat}")
 }
 
-/// Generates a crisp 32x32 RGBA rounded keyboard-badge icon in memory.
 fn build_icon(tone: IconTone) -> Result<Icon, String> {
     const SIZE: u32 = 32;
-    let (r, g, b) = match tone {
-        IconTone::BleLive => (71, 214, 143),      // Green
-        IconTone::UsbOnly => (106, 163, 255),     // Blue
-        IconTone::LowBattery => (245, 185, 66),   // Amber
-        IconTone::Disconnected => (143, 152, 173), // Muted gray
+    let accent = match tone {
+        IconTone::BleLive => icon::ACCENT_BLE,
+        IconTone::UsbOnly => icon::ACCENT_USB,
+        IconTone::LowBattery => icon::ACCENT_LOW,
+        IconTone::Disconnected => icon::ACCENT_OFF,
     };
-    let (bg_r, bg_g, bg_b) = (26u8, 30u8, 42u8);
-
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let center = (SIZE as f32 - 1.0) / 2.0;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * SIZE + x) * 4) as usize;
-
-            if dist <= 14.2 {
-                // Dark badge body with colored outer ring and inner dot
-                if dist >= 10.6 {
-                    rgba[idx] = r;
-                    rgba[idx + 1] = g;
-                    rgba[idx + 2] = b;
-                    rgba[idx + 3] = 255;
-                } else if dist <= 5.5 {
-                    rgba[idx] = r;
-                    rgba[idx + 1] = g;
-                    rgba[idx + 2] = b;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = bg_r;
-                    rgba[idx + 1] = bg_g;
-                    rgba[idx + 2] = bg_b;
-                    rgba[idx + 3] = 255;
-                }
-            } else if dist <= 15.2 {
-                // Soft anti-aliased edge
-                let alpha = ((15.2 - dist) * 255.0).clamp(0.0, 255.0) as u8;
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = alpha;
-            }
-        }
-    }
-
+    let rgba = icon::render_rgba(SIZE, accent);
     Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| e.to_string())
 }

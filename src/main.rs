@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cornix;
+mod icon;
 mod tray;
 
 use cornix::CornixStatus;
@@ -54,9 +55,10 @@ fn main() -> iced::Result {
     .theme(Theme::TokyoNight)
     .default_font(Font::with_name("Yu Gothic UI"))
     .window(window::Settings {
-        size: Size::new(400.0, 330.0),
+        size: Size::new(420.0, 355.0),
         visible: start_visible,
         exit_on_close_request: false,
+        icon: icon::window_icon(),
         ..Default::default()
     })
     .subscription(App::subscription)
@@ -264,23 +266,45 @@ impl App {
                 border: Border::default().rounded(5),
             });
 
-        let battery_card = card(
+        let battery_left_card = card(
             column![
                 row![
-                    text("バッテリー").size(12).color(COLOR_MUTED),
+                    text("バッテリー L（本体）").size(12).color(COLOR_MUTED),
                     space::horizontal(),
-                    text(bat_label).size(26).color(bat_color),
+                    text(bat_label).size(24).color(bat_color),
                 ]
                 .align_y(Alignment::Center),
                 bar,
-                row![
-                    text(bat_note).size(11).color(COLOR_MUTED),
-                    space::horizontal(),
-                    text(updated_line).size(11).color(COLOR_MUTED),
-                ],
+                text(bat_note).size(10).color(COLOR_MUTED),
+                text(updated_line).size(10).color(COLOR_MUTED),
             ]
-            .spacing(8),
+            .spacing(6),
         );
+
+        let right_bar = progress_bar(0.0..=100.0, 0.0)
+            .girth(10)
+            .style(|_theme: &Theme| progress_bar::Style {
+                background: Background::Color(Color::from_rgb(0.10, 0.11, 0.16)),
+                bar: Background::Color(COLOR_MUTED),
+                border: Border::default().rounded(5),
+            });
+
+        let battery_right_card = card(
+            column![
+                row![
+                    text("バッテリー R（右）").size(12).color(COLOR_MUTED),
+                    space::horizontal(),
+                    text("--%").size(24).color(COLOR_MUTED),
+                ]
+                .align_y(Alignment::Center),
+                right_bar,
+                text("V1.12 は個別送信未対応").size(10).color(COLOR_MUTED),
+                text("0x180F が 1 本のみ").size(10).color(COLOR_MUTED),
+            ]
+            .spacing(6),
+        );
+
+        let battery_row = row![battery_left_card, battery_right_card].spacing(10);
 
         // Footer
         let mut footer_items = column![
@@ -312,7 +336,7 @@ impl App {
             column![
                 header,
                 row![usb_card, ble_card].spacing(10),
-                battery_card,
+                battery_row,
                 card(footer_items),
             ]
             .spacing(12),
