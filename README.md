@@ -5,11 +5,13 @@ Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（R
 ## 目的 / ロードマップ
 
 - [x] `iced` の最小ウィンドウ雛形
-- [ ] Windows PnP 経由で USB 認識状態（`VID_E118&PID_0001`）を取得
-- [ ] BLE 接続状態・バッテリー残量（`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`）・最終更新時刻を表示
-- [ ] 定期更新（`iced::time::every` の `Subscription`）
+- [x] Windows PnP（`CfgMgr32`）経由で USB 認識状態（`VID_E118&PID_0001`）を取得
+- [x] BLE 接続状態・バッテリー残量（`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`）・最終更新時刻を表示
+- [x] 定期更新（`iced::time::every` の `Subscription`、3秒間隔）
+- [x] `--dump` CLI 確認モード
 - [ ] タスクトレイ常駐（`tray-icon`）
-- [ ] （将来・ファームウェア改修時）アクティブレイヤー通知（RMK の `LayerChangeEvent`）の受信表示
+- [ ] （将来・任意）`RegisterHotKey` で `F13`〜`F24` のみを受け取る手動レイヤー表示
+- [ ] （将来・ファームウェア改修時）RMK の `LayerChangeEvent` を Raw HID で受信表示
 
 ## 判明している制約（実機確認済み）
 
@@ -20,4 +22,10 @@ Rust + [iced](https://iced.rs/) で作る、分割キーボード **Cornix**（R
 
 ```sh
 cargo run
+```
+
+GUI を開かずに現在値だけ確認する場合:
+
+```sh
+cargo run -- --dump
 ```
