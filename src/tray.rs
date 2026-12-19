@@ -1,15 +1,18 @@
 //! System tray icon & context menu wrapper built on `tray-icon`.
 
+use crate::config::{AppConfig, BT_SLOTS};
 use crate::cornix::CornixStatus;
 use crate::hid::TelemetrySnapshot;
 use crate::icon;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleWindow,
     Refresh,
+    SetOutputUsb,
+    SwitchBtProfile(u8),
     Quit,
 }
 
@@ -25,31 +28,63 @@ pub struct TrayController {
     tray: TrayIcon,
     id_toggle: MenuId,
     id_refresh: MenuId,
+    item_usb: CheckMenuItem,
+    id_usb: MenuId,
+    items_bt: [CheckMenuItem; BT_SLOTS],
+    ids_bt: [MenuId; BT_SLOTS],
     id_quit: MenuId,
     last_tone: IconTone,
     last_tooltip: String,
+    last_bt_labels: [String; BT_SLOTS],
+    last_usb_checked: bool,
+    last_bt_checked: [bool; BT_SLOTS],
 }
 
 impl TrayController {
-    pub fn new(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> Result<Self, String> {
+    pub fn new(
+        status: &CornixStatus,
+        telemetry: Option<&TelemetrySnapshot>,
+        config: &AppConfig,
+    ) -> Result<Self, String> {
         let menu = Menu::new();
         let item_toggle = MenuItem::new("表示 / 隠す", true, None);
         let item_refresh = MenuItem::new("今すぐ更新", true, None);
+
+        let usb_checked = telemetry.map(|t| t.conn_mode == 0).unwrap_or(false);
+        let item_usb = CheckMenuItem::new("出力: USB 優先", true, usb_checked, None);
+
+        let bt_labels: [String; BT_SLOTS] = std::array::from_fn(|i| format_bt_item(i, &config.bt_names[i]));
+        let bt_checked: [bool; BT_SLOTS] = std::array::from_fn(|i| {
+            telemetry
+                .map(|t| t.conn_mode == 1 && t.active_ble_profile == i as u8)
+                .unwrap_or(false)
+        });
+        let items_bt: [CheckMenuItem; BT_SLOTS] =
+            std::array::from_fn(|i| CheckMenuItem::new(&bt_labels[i], true, bt_checked[i], None));
+        let ids_bt: [MenuId; BT_SLOTS] = std::array::from_fn(|i| items_bt[i].id().clone());
+
         let item_quit = MenuItem::new("終了", true, None);
 
         let id_toggle = item_toggle.id().clone();
         let id_refresh = item_refresh.id().clone();
+        let id_usb = item_usb.id().clone();
         let id_quit = item_quit.id().clone();
 
         menu.append(&item_toggle).map_err(|e| e.to_string())?;
         menu.append(&item_refresh).map_err(|e| e.to_string())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
+        menu.append(&item_usb).map_err(|e| e.to_string())?;
+        for bt_item in &items_bt {
+            menu.append(bt_item).map_err(|e| e.to_string())?;
+        }
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|e| e.to_string())?;
         menu.append(&item_quit).map_err(|e| e.to_string())?;
 
-        let tone = pick_tone(status, telemetry);
+        let tone = pick_tone(status, telemetry, config.low_battery_threshold);
         let icon = build_icon(tone)?;
-        let tooltip = build_tooltip(status, telemetry);
+        let tooltip = build_tooltip(status, telemetry, config);
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -63,14 +98,26 @@ impl TrayController {
             tray,
             id_toggle,
             id_refresh,
+            item_usb,
+            id_usb,
+            items_bt,
+            ids_bt,
             id_quit,
             last_tone: tone,
             last_tooltip: tooltip,
+            last_bt_labels: bt_labels,
+            last_usb_checked: usb_checked,
+            last_bt_checked: bt_checked,
         })
     }
 
-    pub fn update(&mut self, status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) {
-        let tone = pick_tone(status, telemetry);
+    pub fn update(
+        &mut self,
+        status: &CornixStatus,
+        telemetry: Option<&TelemetrySnapshot>,
+        config: &AppConfig,
+    ) {
+        let tone = pick_tone(status, telemetry, config.low_battery_threshold);
         if tone != self.last_tone {
             if let Ok(icon) = build_icon(tone) {
                 let _ = self.tray.set_icon(Some(icon));
@@ -78,10 +125,31 @@ impl TrayController {
             }
         }
 
-        let tooltip = build_tooltip(status, telemetry);
+        let tooltip = build_tooltip(status, telemetry, config);
         if tooltip != self.last_tooltip {
             let _ = self.tray.set_tooltip(Some(&tooltip));
             self.last_tooltip = tooltip;
+        }
+
+        let usb_checked = telemetry.map(|t| t.conn_mode == 0).unwrap_or(false);
+        if usb_checked != self.last_usb_checked {
+            self.item_usb.set_checked(usb_checked);
+            self.last_usb_checked = usb_checked;
+        }
+
+        for i in 0..BT_SLOTS {
+            let label = format_bt_item(i, &config.bt_names[i]);
+            if label != self.last_bt_labels[i] {
+                self.items_bt[i].set_text(&label);
+                self.last_bt_labels[i] = label;
+            }
+            let checked = telemetry
+                .map(|t| t.conn_mode == 1 && t.active_ble_profile == i as u8)
+                .unwrap_or(false);
+            if checked != self.last_bt_checked[i] {
+                self.items_bt[i].set_checked(checked);
+                self.last_bt_checked[i] = checked;
+            }
         }
     }
 
@@ -104,6 +172,10 @@ impl TrayController {
                 actions.push(TrayAction::ToggleWindow);
             } else if event.id == self.id_refresh {
                 actions.push(TrayAction::Refresh);
+            } else if event.id == self.id_usb {
+                actions.push(TrayAction::SetOutputUsb);
+            } else if let Some(idx) = self.ids_bt.iter().position(|id| *id == event.id) {
+                actions.push(TrayAction::SwitchBtProfile(idx as u8));
             } else if event.id == self.id_quit {
                 actions.push(TrayAction::Quit);
             }
@@ -113,17 +185,30 @@ impl TrayController {
     }
 }
 
-fn pick_tone(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> IconTone {
+fn format_bt_item(idx: usize, name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        format!("BT{idx}")
+    } else {
+        format!("BT{idx}: {trimmed}")
+    }
+}
+
+fn pick_tone(
+    status: &CornixStatus,
+    telemetry: Option<&TelemetrySnapshot>,
+    threshold: u8,
+) -> IconTone {
     if !status.usb_connected && !status.ble_connected && telemetry.is_none() {
         return IconTone::Disconnected;
     }
 
     let low = match telemetry {
         Some(t) => {
-            t.left_bat_pct.map(|p| p < 20).unwrap_or(false)
-                || t.right_bat_pct.map(|p| p < 20).unwrap_or(false)
+            t.left_bat_pct.map(|p| p <= threshold).unwrap_or(false)
+                || t.right_bat_pct.map(|p| p <= threshold).unwrap_or(false)
         }
-        None => status.battery_percent.map(|p| p < 20).unwrap_or(false),
+        None => status.battery_percent.map(|p| p <= threshold).unwrap_or(false),
     };
     if low {
         return IconTone::LowBattery;
@@ -142,7 +227,11 @@ fn pick_tone(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> Ic
     }
 }
 
-fn build_tooltip(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> String {
+fn build_tooltip(
+    status: &CornixStatus,
+    telemetry: Option<&TelemetrySnapshot>,
+    config: &AppConfig,
+) -> String {
     if let Some(t) = telemetry {
         let l = t
             .left_bat_pct
@@ -157,7 +246,7 @@ fn build_tooltip(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -
         } else {
             format!("BT{}", t.active_ble_profile)
         };
-        let layer = crate::layer_label(t.active_layer);
+        let layer = config.layer_display_name(t.active_layer);
         return format!("Cornix Health\nL: {l} / R: {r}\n{layer} | {mode}");
     }
 

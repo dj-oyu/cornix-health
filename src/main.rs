@@ -4,9 +4,10 @@ mod config;
 mod cornix;
 mod hid;
 mod icon;
+mod notify;
 mod tray;
 
-use config::{AppConfig, BT_SLOTS};
+use config::{AppConfig, BT_SLOTS, LAYER_COUNT, LAYER_PALETTE_NAMES};
 use cornix::CornixStatus;
 use hid::{HidClient, HidCommand, HidEvent, TelemetrySnapshot};
 use iced::time::{self, Duration};
@@ -31,19 +32,14 @@ const COLOR_CARD_BORDER: Color = Color::from_rgb(0.22, 0.25, 0.34);
 const COLOR_PILL_OFF: Color = Color::from_rgb(0.10, 0.11, 0.16);
 const COLOR_PILL_HELD: Color = Color::from_rgb(0.20, 0.31, 0.48);
 
-pub fn layer_label(layer: u8) -> &'static str {
-    match layer {
-        0 => "L0 Base",
-        1 => "L1 数字",
-        2 => "L2 矢印",
-        3 => "L3 記号",
-        4 => "L4 F / BT",
-        5 => "L5 数字ロック",
-        6 => "L6 記号ロック",
-        7 => "L7",
-        8 => "L8",
-        9 => "L9",
-        _ => "L?",
+fn layer_palette_color(index: u8) -> Color {
+    match index % (LAYER_PALETTE_NAMES.len() as u8) {
+        0 => Color::from_rgb(0.42, 0.64, 1.0),  // 青
+        1 => Color::from_rgb(0.28, 0.84, 0.56), // 緑
+        2 => Color::from_rgb(0.95, 0.72, 0.28), // 黄
+        3 => Color::from_rgb(0.73, 0.56, 0.98), // 紫
+        4 => Color::from_rgb(0.32, 0.82, 0.92), // 水
+        _ => Color::from_rgb(0.96, 0.42, 0.48), // 赤
     }
 }
 
@@ -52,6 +48,7 @@ fn main() -> iced::Result {
 
     // CLI inspection mode: `cornix-health --dump` prints current status and exits.
     if args.iter().any(|a| a == "--dump") {
+        let cfg = AppConfig::load();
         let s = cornix::read_status();
         println!("usb_connected: {}", s.usb_connected);
         println!("usb_instance:  {:?}", s.usb_instance);
@@ -68,12 +65,20 @@ fn main() -> iced::Result {
         if let Some(t) = hid::probe_once() {
             println!("--- custom HID telemetry (0xFF61:0x61) ---");
             println!("proto_ver:     {}", t.protocol_version);
-            println!("active_layer:  {} ({})", t.active_layer, layer_label(t.active_layer));
+            println!(
+                "active_layer:  {} ({})",
+                t.active_layer,
+                cfg.layer_display_name(t.active_layer)
+            );
             println!("default_layer: {}", t.default_layer);
             println!("layer_mask:    0b{:010b}", t.layer_mask);
             println!("left_battery:  {:?}% ({:?} mV)", t.left_bat_pct, t.left_bat_mv);
             println!("right_battery: {:?}% ({:?} mV)", t.right_bat_pct, t.right_bat_mv);
-            println!("conn_mode:     {} ({})", t.conn_mode, if t.conn_mode == 0 { "USB" } else { "BLE" });
+            println!(
+                "conn_mode:     {} ({})",
+                t.conn_mode,
+                if t.conn_mode == 0 { "USB" } else { "BLE" }
+            );
             println!("ble_profile:   {}/{}", t.active_ble_profile, t.ble_profiles_num);
             println!("split_conn:    {}", t.split_connected);
             println!("ble_host_conn: {}", t.ble_host_connected);
@@ -96,7 +101,7 @@ fn main() -> iced::Result {
     .theme(Theme::TokyoNight)
     .default_font(Font::with_name("Yu Gothic UI"))
     .window(window::Settings {
-        size: Size::new(450.0, 560.0),
+        size: Size::new(455.0, 580.0),
         visible: start_visible,
         exit_on_close_request: false,
         icon: icon::window_icon(),
@@ -114,6 +119,9 @@ struct App {
     hid_error: Option<String>,
     config: AppConfig,
     config_notice: Option<String>,
+    editing_layers: bool,
+    left_low_alerted: bool,
+    right_low_alerted: bool,
     tray: Option<TrayController>,
     tray_error: Option<String>,
     window_visible: bool,
@@ -131,6 +139,11 @@ enum Message {
     SetOutputMode(u8),
     SwitchBtProfile(u8),
     EditBtName(usize, String),
+    ToggleEditLayers,
+    EditLayerName(usize, String),
+    CycleLayerColor(usize),
+    ToggleLowBatteryNotify,
+    TestNotify,
     Quit,
 }
 
@@ -139,7 +152,7 @@ impl App {
         let status = cornix::read_status();
         let config = AppConfig::load();
         let hid_client = HidClient::spawn();
-        let (tray, tray_error) = match TrayController::new(&status, None) {
+        let (tray, tray_error) = match TrayController::new(&status, None, &config) {
             Ok(t) => (Some(t), None),
             Err(e) => (None, Some(e)),
         };
@@ -152,6 +165,9 @@ impl App {
             hid_error: None,
             config,
             config_notice: None,
+            editing_layers: false,
+            left_low_alerted: false,
+            right_low_alerted: false,
             tray,
             tray_error,
             window_visible: start_visible,
@@ -162,16 +178,64 @@ impl App {
         (app, window::oldest().map(Message::WindowIdResolved))
     }
 
+    fn save_config(&mut self, ok_msg: &str) {
+        self.config_notice = match self.config.save() {
+            Ok(()) => Some(ok_msg.to_string()),
+            Err(e) => Some(format!("保存失敗: {e}")),
+        };
+    }
+
+    fn check_low_battery_alerts(&mut self) {
+        if !self.config.notify_low_battery {
+            return;
+        }
+        let thr = self.config.low_battery_threshold;
+        let reset = thr.saturating_add(5);
+
+        let (left_pct, right_pct) = match &self.telemetry {
+            Some(t) => (t.left_bat_pct, t.right_bat_pct),
+            None => (
+                self.status.ble_connected.then_some(self.status.battery_percent).flatten(),
+                None,
+            ),
+        };
+
+        if let Some(p) = left_pct {
+            if p <= thr && !self.left_low_alerted {
+                self.left_low_alerted = true;
+                notify::show_toast(
+                    "Cornix バッテリー低下 (L)",
+                    &format!("左半分の残量が {p}% になりました。充電をおすすめします。"),
+                );
+            } else if p >= reset {
+                self.left_low_alerted = false;
+            }
+        }
+
+        if let Some(p) = right_pct {
+            if p <= thr && !self.right_low_alerted {
+                self.right_low_alerted = true;
+                notify::show_toast(
+                    "Cornix バッテリー低下 (R)",
+                    &format!("右半分の残量が {p}% になりました。充電をおすすめします。"),
+                );
+            } else if p >= reset {
+                self.right_low_alerted = false;
+            }
+        }
+    }
+
     fn refresh_now(&mut self) {
         self.status = cornix::read_status();
         self.last_refresh = Instant::now();
         self.hid_client.send(HidCommand::RequestHealth);
+        self.check_low_battery_alerts();
         self.sync_tray();
     }
 
     fn sync_tray(&mut self) {
         if let Some(tray) = &mut self.tray {
-            tray.update(&self.status, self.telemetry.as_ref());
+            tray.update(&self.status, self.telemetry.as_ref(), &self.config);
         }
     }
 
@@ -212,11 +276,59 @@ impl App {
             Message::EditBtName(idx, value) => {
                 if idx < BT_SLOTS {
                     self.config.bt_names[idx] = value;
-                    self.config_notice = match self.config.save() {
-                        Ok(()) => Some("愛称を自動保存しました".to_string()),
-                        Err(e) => Some(format!("保存失敗: {e}")),
-                    };
+                    self.save_config("設定を自動保存しました");
+                    self.sync_tray();
                 }
+                Task::none()
+            }
+            Message::ToggleEditLayers => {
+                self.editing_layers = !self.editing_layers;
+                let id = self.window_id;
+                if let Some(id) = id {
+                    let h = if self.editing_layers { 760.0 } else { 580.0 };
+                    window::resize(id, Size::new(455.0, h))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::EditLayerName(idx, value) => {
+                if idx < LAYER_COUNT {
+                    self.config.layer_names[idx] = value;
+                    self.save_config("レイヤー名を保存しました");
+                    self.sync_tray();
+                }
+                Task::none()
+            }
+            Message::CycleLayerColor(idx) => {
+                if idx < LAYER_COUNT {
+                    self.config.layer_colors[idx] =
+                        (self.config.layer_colors[idx] + 1) % (LAYER_PALETTE_NAMES.len() as u8);
+                    self.save_config("レイヤー色を保存しました");
+                }
+                Task::none()
+            }
+            Message::ToggleLowBatteryNotify => {
+                self.config.notify_low_battery = !self.config.notify_low_battery;
+                self.save_config("通知設定を保存しました");
+                Task::none()
+            }
+            Message::TestNotify => {
+                let l = self
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.left_bat_pct)
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "--%".to_string());
+                let r = self
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.right_bat_pct)
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "--%".to_string());
+                notify::show_toast(
+                    "Cornix Health テスト通知",
+                    &format!("通知は正常に動作しています (L: {l} / R: {r})"),
+                );
                 Task::none()
             }
             Message::Tick => {
@@ -236,6 +348,7 @@ impl App {
                         HidEvent::Snapshot(snap) => {
                             self.hid_connected = true;
                             self.telemetry = Some(snap);
+                            self.check_low_battery_alerts();
                             tray_dirty = true;
                         }
                         HidEvent::Error(e) => {
@@ -247,6 +360,7 @@ impl App {
                 if self.last_refresh.elapsed() >= Duration::from_secs(POLL_INTERVAL_SECS) {
                     self.status = cornix::read_status();
                     self.last_refresh = Instant::now();
+                    self.check_low_battery_alerts();
                     tray_dirty = true;
                 }
 
@@ -265,6 +379,17 @@ impl App {
                     match action {
                         TrayAction::ToggleWindow => tasks.push(self.update(Message::ToggleWindow)),
                         TrayAction::Refresh => self.refresh_now(),
+                        TrayAction::SetOutputUsb => {
+                            self.hid_error = None;
+                            self.hid_client.send(HidCommand::SetConnectionType(0));
+                        }
+                        TrayAction::SwitchBtProfile(idx) => {
+                            self.hid_error = None;
+                            self.hid_client.send(HidCommand::SetBleProfile {
+                                profile: idx,
+                                switch_to_ble: true,
+                            });
+                        }
                         TrayAction::Quit => tasks.push(self.update(Message::Quit)),
                     }
                 }
@@ -433,15 +558,36 @@ impl App {
         let battery_left_card = battery_card("バッテリー L（左）", l_pct, l_line1, l_line2);
         let battery_right_card = battery_card("バッテリー R（右）", r_pct, r_line1, r_line2);
 
-        // Real-time Layer Card
-        let layer_card = if let Some(snap) = t {
+        // Real-time Layer Card (with customizable names & colors)
+        let edit_btn = button(
+            text(if self.editing_layers {
+                "完了"
+            } else {
+                "編集"
+            })
+            .size(11),
+        )
+        .padding([3, 8])
+        .on_press(Message::ToggleEditLayers);
+
+        let mut layer_items = column![].spacing(8);
+
+        if let Some(snap) = t {
+            let active_color = layer_palette_color(
+                self.config
+                    .layer_colors
+                    .get(snap.active_layer as usize)
+                    .copied()
+                    .unwrap_or(0),
+            );
             let mut pills = row![].spacing(4);
-            for i in 0..10u8 {
+            for i in 0..LAYER_COUNT as u8 {
                 let is_active = snap.active_layer == i;
                 let is_held = (snap.layer_mask & (1u16 << i)) != 0;
                 let is_default = snap.default_layer == i;
+                let c = layer_palette_color(self.config.layer_colors[i as usize]);
                 let bg = if is_active {
-                    COLOR_BLUE
+                    c
                 } else if is_held {
                     COLOR_PILL_HELD
                 } else {
@@ -457,7 +603,7 @@ impl App {
                 let border_color = if is_default {
                     COLOR_OK
                 } else if is_active {
-                    COLOR_BLUE
+                    c
                 } else {
                     COLOR_CARD_BORDER
                 };
@@ -477,36 +623,77 @@ impl App {
                         }),
                 );
             }
-            card(
-                column![
-                    row![
-                        text("アクティブレイヤー").size(12).color(COLOR_MUTED),
-                        space::horizontal(),
-                        text(layer_label(snap.active_layer))
-                            .size(18)
-                            .color(COLOR_BLUE),
-                    ]
-                    .align_y(Alignment::Center),
-                    pills,
+            layer_items = layer_items.push(
+                row![
+                    text("アクティブレイヤー").size(12).color(COLOR_MUTED),
+                    space::horizontal(),
+                    text(self.config.layer_display_name(snap.active_layer))
+                        .size(17)
+                        .color(active_color),
+                    edit_btn,
                 ]
-                .spacing(8),
-            )
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            layer_items = layer_items.push(pills);
         } else {
-            card(
-                column![
-                    row![
-                        text("アクティブレイヤー").size(12).color(COLOR_MUTED),
-                        space::horizontal(),
-                        text("--").size(16).color(COLOR_MUTED),
-                    ]
-                    .align_y(Alignment::Center),
-                    text("カスタムFW (health-0.2) を USB 接続すると 0ms で表示されます")
-                        .size(10)
-                        .color(COLOR_MUTED),
+            layer_items = layer_items.push(
+                row![
+                    text("アクティブレイヤー").size(12).color(COLOR_MUTED),
+                    space::horizontal(),
+                    text("--").size(16).color(COLOR_MUTED),
+                    edit_btn,
                 ]
-                .spacing(4),
-            )
-        };
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            layer_items = layer_items.push(
+                text("カスタムFW (health-0.2) を USB 接続すると 0ms で表示されます")
+                    .size(10)
+                    .color(COLOR_MUTED),
+            );
+        }
+
+        if self.editing_layers {
+            let mut grid = column![].spacing(4);
+            for pair in (0..LAYER_COUNT).step_by(2) {
+                let mut r = row![].spacing(8);
+                for idx in [pair, pair + 1] {
+                    if idx >= LAYER_COUNT {
+                        continue;
+                    }
+                    let color_idx = self.config.layer_colors[idx];
+                    let swatch = layer_palette_color(color_idx);
+                    let color_btn = button(text(LAYER_PALETTE_NAMES[color_idx as usize]).size(10))
+                        .padding([3, 6])
+                        .on_press(Message::CycleLayerColor(idx))
+                        .style(move |_theme: &Theme, _status| button::Style {
+                            background: Some(Background::Color(swatch)),
+                            text_color: Color::from_rgb(0.08, 0.10, 0.14),
+                            border: Border::default().rounded(5),
+                            ..Default::default()
+                        });
+                    let name_input = text_input("名前", &self.config.layer_names[idx])
+                        .on_input(move |v| Message::EditLayerName(idx, v))
+                        .size(11)
+                        .padding([3, 6]);
+                    r = r.push(
+                        row![
+                            text(format!("L{idx}")).size(11).color(COLOR_MUTED).width(22),
+                            color_btn,
+                            name_input,
+                        ]
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                grid = grid.push(r);
+            }
+            layer_items = layer_items.push(grid);
+        }
+
+        let layer_card = card(layer_items);
 
         // Output & BT Profile Switcher Card
         let current_mode = t.map(|snap| snap.conn_mode);
@@ -580,13 +767,36 @@ impl App {
 
         let switcher_card = card(bt_rows);
 
-        // Footer
+        // Footer + Notification Toggle
+        let notify_label = if self.config.notify_low_battery {
+            format!("低下通知 ON (≤{}%)", self.config.low_battery_threshold)
+        } else {
+            "低下通知 OFF".to_string()
+        };
+        let notify_btn = mode_button(
+            notify_label,
+            self.config.notify_low_battery,
+            true,
+            Message::ToggleLowBatteryNotify,
+        );
+        let test_btn = button(text("テスト").size(10))
+            .padding([3, 8])
+            .on_press(Message::TestNotify);
+
         let mut footer_items = column![
-            text("× でトレイ収納 / 左クリック表示切替（vial.rocks と同時利用可）")
+            row![
+                text("バッテリー通知").size(11).color(COLOR_MUTED),
+                space::horizontal(),
+                notify_btn,
+                test_btn,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text("トレイ右クリックから USB / BT0-2 を即切替可能（vial.rocks と同時利用可）")
                 .size(10)
                 .color(COLOR_MUTED),
         ]
-        .spacing(3);
+        .spacing(4);
 
         if let Some(snap) = t {
             let mins = snap.uptime_secs / 60;
@@ -635,12 +845,12 @@ impl App {
 }
 
 fn mode_button<'a>(
-    label: &'a str,
+    label: impl Into<String>,
     active: bool,
     enabled: bool,
     msg: Message,
 ) -> Element<'a, Message> {
-    let mut b = button(text(label).size(11)).padding([4, 9]);
+    let mut b = button(text(label.into()).size(11)).padding([4, 9]);
     if enabled {
         b = b.on_press(msg);
     }
