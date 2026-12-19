@@ -38,3 +38,8 @@ cargo run -- --show
 # GUI を開かずに現在値だけ確認
 cargo run -- --dump
 ```
+
+## カスタムファームウェア
+
+[firmware/](./firmware/) に、純正 V1.12 UF2 の実バイナリとピン配置を突合検証済みの RMK（nRF52840）ビルド土台を配置しています。
+詳細は [firmware/README.md](./firmware/README.md) を参照してください。
