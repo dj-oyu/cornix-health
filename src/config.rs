@@ -15,6 +15,10 @@ pub struct AppConfig {
     pub layer_colors: [u8; LAYER_COUNT],
     pub notify_low_battery: bool,
     pub low_battery_threshold: u8,
+    pub central_delay_ms: u8,
+    pub led_brightness: u8,
+    /// Bitmask: bit0=BT switch, bit1=USB connect, bit2=Modifiers
+    pub led_flags: u8,
 }
 
 impl Default for AppConfig {
@@ -41,6 +45,9 @@ impl Default for AppConfig {
             layer_colors: [0, 4, 1, 2, 5, 4, 2, 3, 3, 3],
             notify_low_battery: true,
             low_battery_threshold: 20,
+            central_delay_ms: 5,
+            led_brightness: 50,
+            led_flags: 0x07,
         }
     }
 }
@@ -102,6 +109,18 @@ impl AppConfig {
                 if let Ok(t) = val.parse::<u8>() {
                     cfg.low_battery_threshold = t.clamp(5, 50);
                 }
+            } else if key == "central_delay_ms" {
+                if let Ok(ms) = val.parse::<u8>() {
+                    cfg.central_delay_ms = ms.min(20);
+                }
+            } else if key == "led_brightness" {
+                if let Ok(b) = val.parse::<u8>() {
+                    cfg.led_brightness = b.min(100);
+                }
+            } else if key == "led_flags" {
+                if let Ok(f) = val.parse::<u8>() {
+                    cfg.led_flags = f & 0x07;
+                }
             }
         }
         cfg
@@ -130,6 +149,9 @@ impl AppConfig {
             "low_battery_threshold={}\n",
             self.low_battery_threshold
         ));
+        out.push_str(&format!("central_delay_ms={}\n", self.central_delay_ms));
+        out.push_str(&format!("led_brightness={}\n", self.led_brightness));
+        out.push_str(&format!("led_flags={}\n", self.led_flags));
         fs::write(&path, out).map_err(|e| e.to_string())
     }
 }

@@ -9,9 +9,9 @@ mod tray;
 
 use config::{AppConfig, BT_SLOTS, LAYER_COUNT, LAYER_PALETTE_NAMES};
 use cornix::CornixStatus;
-use hid::{HidClient, HidCommand, HidEvent, TelemetrySnapshot};
+use hid::{HidClient, HidCommand, HidEvent, TelemetrySnapshot, LED_FLAG_BT, LED_FLAG_MOD, LED_FLAG_USB};
 use iced::time::{self, Duration};
-use iced::widget::{button, column, container, progress_bar, row, space, text, text_input};
+use iced::widget::{button, column, container, progress_bar, row, slider, space, text, text_input};
 use iced::window::{self, Mode};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Task, Theme,
@@ -101,7 +101,7 @@ fn main() -> iced::Result {
     .theme(Theme::TokyoNight)
     .default_font(Font::with_name("Yu Gothic UI"))
     .window(window::Settings {
-        size: Size::new(455.0, 620.0),
+        size: Size::new(455.0, 695.0),
         visible: start_visible,
         exit_on_close_request: false,
         icon: icon::window_icon(),
@@ -145,6 +145,9 @@ enum Message {
     ToggleLowBatteryNotify,
     TestNotify,
     SetCentralDelay(u8),
+    SetLedBrightness(u8),
+    ToggleLedFlag(u8),
+    PreviewLed(u8),
     Quit,
 }
 
@@ -286,7 +289,7 @@ impl App {
                 self.editing_layers = !self.editing_layers;
                 let id = self.window_id;
                 if let Some(id) = id {
-                    let h = if self.editing_layers { 800.0 } else { 620.0 };
+                    let h = if self.editing_layers { 875.0 } else { 695.0 };
                     window::resize(id, Size::new(455.0, h))
                 } else {
                     Task::none()
@@ -315,7 +318,40 @@ impl App {
             }
             Message::SetCentralDelay(ms) => {
                 self.hid_error = None;
+                self.config.central_delay_ms = ms;
+                self.save_config("設定を自動保存しました");
                 self.hid_client.send(HidCommand::SetCentralDelayMs(ms));
+                Task::none()
+            }
+            Message::SetLedBrightness(val) => {
+                let b = val.min(100);
+                if self.config.led_brightness != b {
+                    self.config.led_brightness = b;
+                    let _ = self.config.save();
+                    self.hid_client.send(HidCommand::SetLedConfig {
+                        brightness: self.config.led_brightness,
+                        flags: self.config.led_flags,
+                        preview: 0,
+                    });
+                }
+                Task::none()
+            }
+            Message::ToggleLedFlag(bit) => {
+                self.config.led_flags ^= bit;
+                self.save_config("LED 設定を保存しました");
+                self.hid_client.send(HidCommand::SetLedConfig {
+                    brightness: self.config.led_brightness,
+                    flags: self.config.led_flags,
+                    preview: 0,
+                });
+                Task::none()
+            }
+            Message::PreviewLed(mode) => {
+                self.hid_client.send(HidCommand::SetLedConfig {
+                    brightness: self.config.led_brightness,
+                    flags: self.config.led_flags,
+                    preview: mode,
+                });
                 Task::none()
             }
             Message::TestNotify => {
@@ -344,6 +380,13 @@ impl App {
                         HidEvent::Connected => {
                             self.hid_connected = true;
                             self.hid_error = None;
+                            // Auto-sync saved LED & de-skew settings whenever keyboard connects
+                            self.hid_client.send(HidCommand::SetCentralDelayMs(self.config.central_delay_ms));
+                            self.hid_client.send(HidCommand::SetLedConfig {
+                                brightness: self.config.led_brightness,
+                                flags: self.config.led_flags,
+                                preview: 0,
+                            });
                             tray_dirty = true;
                         }
                         HidEvent::Disconnected => {
@@ -773,6 +816,34 @@ impl App {
 
         let switcher_card = card(bt_rows);
 
+        // LED Settings Card
+        let led_b = self.config.led_brightness;
+        let led_f = self.config.led_flags;
+        let led_card = card(
+            column![
+                row![
+                    text("LED ステータスランプ").size(12).color(COLOR_MUTED),
+                    space::horizontal(),
+                    text(format!("光量 {led_b}%")).size(11).color(if led_b > 0 { COLOR_BLUE } else { COLOR_MUTED }),
+                ]
+                .align_y(Alignment::Center),
+                slider(0.0..=100.0, led_b as f32, |v| Message::SetLedBrightness(v.round() as u8))
+                    .step(5.0_f32)
+                    .width(Length::Fill),
+                row![
+                    mode_button("BT 切替", (led_f & LED_FLAG_BT) != 0, true, Message::ToggleLedFlag(LED_FLAG_BT)),
+                    mode_button("USB 接続", (led_f & LED_FLAG_USB) != 0, true, Message::ToggleLedFlag(LED_FLAG_USB)),
+                    mode_button("修飾キー", (led_f & LED_FLAG_MOD) != 0, true, Message::ToggleLedFlag(LED_FLAG_MOD)),
+                    space::horizontal(),
+                    mode_button("BT試灯", false, self.hid_connected, Message::PreviewLed(2)),
+                    mode_button("USB試灯", false, self.hid_connected, Message::PreviewLed(1)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(7),
+        );
+
         // Footer + Notification Toggle
         let notify_label = if self.config.notify_low_battery {
             format!("低下通知 ON (≤{}%)", self.config.low_battery_threshold)
@@ -851,6 +922,7 @@ impl App {
                 row![battery_left_card, battery_right_card].spacing(10),
                 layer_card,
                 switcher_card,
+                led_card,
                 card(footer_items),
             ]
             .spacing(10),

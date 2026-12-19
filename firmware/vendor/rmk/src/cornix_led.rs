@@ -50,6 +50,17 @@ static MODIFIERS: AtomicU8 = AtomicU8::new(0);
 static USB_FLASH_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static BT_FLASH_PROFILE: AtomicU8 = AtomicU8::new(0xFF);
 
+// Live user-configurable settings (updated via custom HID 0xF0 0x05)
+// Brightness: 0..=100 (50 = tuned default ~24/255, 100 = 2x ~48/255)
+// Flags: bit0=BT switch, bit1=USB connect, bit2=Modifiers
+pub const LED_FLAG_BT: u8 = 0x01;
+pub const LED_FLAG_USB: u8 = 0x02;
+pub const LED_FLAG_MOD: u8 = 0x04;
+pub const LED_FLAGS_ALL: u8 = LED_FLAG_BT | LED_FLAG_USB | LED_FLAG_MOD;
+
+static LED_BRIGHTNESS: AtomicU8 = AtomicU8::new(50);
+static LED_FLAGS: AtomicU8 = AtomicU8::new(LED_FLAGS_ALL);
+
 // Packed local LEDs for the hardware task: (r0<<16)|(g0<<8)|b0 and (r1<<16)|(g1<<8)|b1
 static LOCAL_LED0: AtomicU32 = AtomicU32::new(0);
 static LOCAL_LED1: AtomicU32 = AtomicU32::new(0);
@@ -70,6 +81,38 @@ fn pack_rgb(c: [u8; 3]) -> u32 {
 #[inline]
 fn unpack_rgb(v: u32) -> [u8; 3] {
     [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8]
+}
+
+pub(crate) fn get_brightness() -> u8 {
+    LED_BRIGHTNESS.load(Ordering::Acquire)
+}
+
+pub(crate) fn get_flags() -> u8 {
+    LED_FLAGS.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_config(brightness: u8, flags: u8) {
+    let b = brightness.min(100);
+    let f = flags & LED_FLAGS_ALL;
+    LED_BRIGHTNESS.store(b, Ordering::Release);
+    LED_FLAGS.store(f, Ordering::Release);
+    CENTRAL_STATE_SIGNAL.signal(());
+}
+
+fn scale_rgb(c: [u8; 3], brightness: u8) -> [u8; 3] {
+    if brightness == 0 {
+        return COLOR_OFF;
+    }
+    let scale = |ch: u8| -> u8 {
+        if ch == 0 {
+            0
+        } else {
+            // 50 -> 1.0x, 100 -> 2.0x; keep at least 1 so dim colors stay visible
+            let v = (ch as u32 * brightness as u32 + 25) / 50;
+            v.clamp(1, 255) as u8
+        }
+    };
+    [scale(c[0]), scale(c[1]), scale(c[2])]
 }
 
 pub(crate) fn set_modifiers(mods: u8) {
@@ -104,29 +147,35 @@ pub(crate) fn get_right_leds_bytes() -> [u8; 6] {
     [c0[0], c0[1], c0[2], c1[0], c1[1], c1[2]]
 }
 
-fn compute_4_leds(bt_active: Option<u8>, usb_active: bool, mods: u8) -> [[u8; 3]; 4] {
+fn compute_4_leds(bt_active: Option<u8>, usb_active: bool, mods: u8, brightness: u8, flags: u8) -> [[u8; 3]; 4] {
+    if brightness == 0 {
+        return [COLOR_OFF; 4];
+    }
+
     // 1. BT profile switch takes highest priority
-    if let Some(slot) = bt_active {
+    if (flags & LED_FLAG_BT) != 0
+        && let Some(slot) = bt_active
+    {
         if slot < 4 {
-            let mut out = [COLOR_BT_INACTIVE; 4];
-            out[slot as usize] = COLOR_BT_ACTIVE;
+            let mut out = [scale_rgb(COLOR_BT_INACTIVE, brightness); 4];
+            out[slot as usize] = scale_rgb(COLOR_BT_ACTIVE, brightness);
             return out;
         }
-        return [COLOR_BT_OVERFLOW; 4];
+        return [scale_rgb(COLOR_BT_OVERFLOW, brightness); 4];
     }
 
     // 2. USB connected splash
-    if usb_active {
-        return [COLOR_USB; 4];
+    if (flags & LED_FLAG_USB) != 0 && usb_active {
+        return [scale_rgb(COLOR_USB, brightness); 4];
     }
 
     // 3. Real-time modifier indicators (Shift, Ctrl, Alt, GUI)
-    if mods != 0 {
+    if (flags & LED_FLAG_MOD) != 0 && mods != 0 {
         return [
-            if (mods & 0x22) != 0 { COLOR_MOD_SHIFT } else { COLOR_OFF },
-            if (mods & 0x11) != 0 { COLOR_MOD_CTRL } else { COLOR_OFF },
-            if (mods & 0x44) != 0 { COLOR_MOD_ALT } else { COLOR_OFF },
-            if (mods & 0x88) != 0 { COLOR_MOD_GUI } else { COLOR_OFF },
+            if (mods & 0x22) != 0 { scale_rgb(COLOR_MOD_SHIFT, brightness) } else { COLOR_OFF },
+            if (mods & 0x11) != 0 { scale_rgb(COLOR_MOD_CTRL, brightness) } else { COLOR_OFF },
+            if (mods & 0x44) != 0 { scale_rgb(COLOR_MOD_ALT, brightness) } else { COLOR_OFF },
+            if (mods & 0x88) != 0 { scale_rgb(COLOR_MOD_GUI, brightness) } else { COLOR_OFF },
         ];
     }
 
@@ -189,7 +238,9 @@ pub(crate) async fn run_central_led_manager() {
             }
 
             let mods = MODIFIERS.load(Ordering::Acquire);
-            let leds = compute_4_leds(bt_flash.map(|(s, _)| s), usb_deadline.is_some(), mods);
+            let brightness = LED_BRIGHTNESS.load(Ordering::Acquire);
+            let flags = LED_FLAGS.load(Ordering::Acquire);
+            let leds = compute_4_leds(bt_flash.map(|(s, _)| s), usb_deadline.is_some(), mods, brightness, flags);
             apply_4_leds(leds, &mut last_right);
 
             // Compute next wakeup deadline

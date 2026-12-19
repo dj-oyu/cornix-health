@@ -16,6 +16,7 @@ pub const CMD_GET_HEALTH: u8 = 0x01;
 pub const CMD_SET_BLE_PROFILE: u8 = 0x02;
 pub const CMD_SET_CONNECTION_TYPE: u8 = 0x03;
 pub const CMD_SET_CENTRAL_DELAY: u8 = 0x04;
+pub const CMD_SET_LED_CONFIG: u8 = 0x05;
 pub const CMD_PUSH_EVENT: u8 = 0x10;
 
 pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
@@ -207,6 +208,8 @@ pub(crate) fn build_packet(cmd: u8, status: u8) -> [u8; 32] {
     let uptime = Instant::now().as_secs() as u32;
     pkt[18..22].copy_from_slice(&uptime.to_le_bytes());
     pkt[22] = CENTRAL_DELAY_MS.load(Ordering::Acquire);
+    pkt[23] = crate::cornix_led::get_brightness();
+    pkt[24] = crate::cornix_led::get_flags();
 
     pkt
 }
@@ -271,6 +274,27 @@ pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
                 } else {
                     1
                 }
+            } else {
+                1
+            }
+        }
+        CMD_SET_LED_CONFIG => {
+            if let (Some(&brightness), Some(&flags)) = (req.get(2), req.get(3)) {
+                crate::cornix_led::set_config(brightness, flags);
+                // Optional preview trigger: 1 = USB flash, 2 = BT slot bar
+                match req.get(4).copied().unwrap_or(0) {
+                    1 => crate::cornix_led::notify_usb_connected(),
+                    2 => {
+                        #[cfg(feature = "_ble")]
+                        let slot = crate::ble::ACTIVE_PROFILE.load(Ordering::Acquire);
+                        #[cfg(not(feature = "_ble"))]
+                        let slot = 0;
+                        crate::cornix_led::notify_bt_profile(slot);
+                    }
+                    _ => {}
+                }
+                notify_changed();
+                0
             } else {
                 1
             }
