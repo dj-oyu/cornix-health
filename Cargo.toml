@@ -1,0 +1,8 @@
+[package]
+name = "cornix-health"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Windows desktop health monitor for the Cornix split keyboard"
+
+[dependencies]
+iced = "0.14"
