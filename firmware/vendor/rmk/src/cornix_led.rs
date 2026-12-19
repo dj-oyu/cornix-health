@@ -25,8 +25,9 @@ const LEFT_POWER_PIN: u8 = 13;
 const RIGHT_DATA_PIN: u8 = 13;
 const RIGHT_POWER_PIN: u8 = 24;
 
-// Set true if physical LED order on a half appears inner->outer instead of outer->inner.
-const REVERSE_LEFT_ORDER: bool = false;
+// Verified on real Cornix hardware (health-0.6 test):
+// Left PCB physical chain runs inner->outer (needs reverse); Right runs left->right (normal).
+const REVERSE_LEFT_ORDER: bool = true;
 const REVERSE_RIGHT_ORDER: bool = false;
 
 const BT_SHOW_MS: u64 = 2500;
@@ -337,6 +338,20 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                     send_ws2812_spim3(data_pin, [COLOR_OFF, COLOR_OFF]);
                     last_sent = [COLOR_OFF, COLOR_OFF];
                     pending_off = true;
+                    // Send one confirmation OFF frame after 120ms to clear any latched WS2812 glitch
+                    if matches!(
+                        select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(120)).await,
+                        Either::First(())
+                    ) {
+                        continue;
+                    }
+                    let c0 = unpack_rgb(LOCAL_LED0.load(Ordering::Acquire));
+                    let c1 = unpack_rgb(LOCAL_LED1.load(Ordering::Acquire));
+                    if c0 == COLOR_OFF && c1 == COLOR_OFF {
+                        send_ws2812_spim3(data_pin, [COLOR_OFF, COLOR_OFF]);
+                    } else {
+                        continue;
+                    }
                 }
                 if pending_off {
                     // On USB, keep the left LED rail energized so modifier LEDs always respond in 0ms
@@ -406,12 +421,18 @@ fn disable_spim3() {
 }
 
 #[cfg(feature = "_nrf_ble")]
+static mut WS2812_TX_BUF: [u8; 4 + 24 + 64] = [0u8; 4 + 24 + 64];
+
+#[cfg(feature = "_nrf_ble")]
 fn send_ws2812_spim3(data_pin: u8, leds: [[u8; 3]; 2]) {
+    use core::sync::atomic::compiler_fence;
     use embassy_nrf::pac::{P0, SPIM3, gpio::vals as gvals, shared::regs::Psel, spim::vals};
 
     // 4 MHz SPIM3: 250ns/bit -> 2 WS2812 bits per byte (1 = 0b1110, 0 = 0b1000)
-    // 4 leading zero bytes + 24 data bytes (2 LEDs * GRB) + 48 trailing reset zero bytes (96us LOW)
-    let mut tx = [0u8; 4 + 24 + 48];
+    // 4 leading zero bytes + 24 data bytes (2 LEDs * GRB) + 64 trailing reset zero bytes (128us LOW)
+    let tx_ptr = unsafe { core::ptr::addr_of_mut!(WS2812_TX_BUF) };
+    let tx = unsafe { &mut *tx_ptr };
+    tx.fill(0);
     let mut idx = 4;
     for rgb in leds {
         // Cornix WS2812 uses GRB byte order
@@ -449,11 +470,17 @@ fn send_ws2812_spim3(data_pin: u8, leds: [[u8; 3]; 2]) {
     r.orc().write(|w| w.set_orc(0));
     r.enable().write(|w| w.set_enable(vals::Enable::ENABLED));
 
+    compiler_fence(Ordering::SeqCst);
     r.txd().ptr().write_value(tx.as_ptr() as u32);
     r.txd().maxcnt().write(|w| w.set_maxcnt(tx.len() as u16));
     r.events_end().write_value(0);
     r.tasks_start().write_value(1);
-    // 76 bytes @ 4MHz takes only ~152us via DMA
+    // 92 bytes @ 4MHz takes only ~184us via DMA
     while r.events_end().read() == 0 {}
     r.events_end().write_value(0);
+    compiler_fence(Ordering::SeqCst);
+
+    // Release MOSI back to rock-solid LOW GPIO between frames so reset pulse never glitches
+    r.enable().write(|w| w.set_enable(vals::Enable::DISABLED));
+    P0.outclr().write(|w| w.set_pin(data_pin as usize, true));
 }
