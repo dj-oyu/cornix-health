@@ -23,12 +23,26 @@
 3. **`LayerChangeEvent` の PC 通知**（Raw HID 経由 → `cornix-health` にリアルタイム表示）
 4. **PC からの BT プロファイル切替コマンド**（`BT0 / BT1 / BT2 / SWITCH`）
 
-## ビルド準備（未実行）
+## ビルド手順（Windows 検証済み）
 
-```sh
+```powershell
+# 1. 初回のみ
 rustup target add thumbv7em-none-eabihf
 rustup component add llvm-tools
-cargo install flip-link cargo-binutils cargo-hex-to-uf2 cargo-make
-cd firmware
-cargo make uf2
+cargo install flip-link cargo-binutils cargo-hex-to-uf2
+winget install --id LLVM.LLVM -e
+
+# 2. Windows のみ: git checkout で nrf-sdc-sys/third_party がテキストファイル化された場合、
+#    ../nrf-mpsl-sys/third_party への NTFS ジャンクションに張り替える
+
+# 3. ビルド & UF2 生成
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+Set-Location firmware
+cargo build --release
+rust-objcopy -O ihex target\thumbv7em-none-eabihf\release\central cornix-left-custom.hex
+rust-objcopy -O ihex target\thumbv7em-none-eabihf\release\peripheral cornix-right-custom.hex
+cargo hex-to-uf2 --input-path cornix-left-custom.hex --output-path cornix-left-custom.uf2 --family nrf52840
+cargo hex-to-uf2 --input-path cornix-right-custom.hex --output-path cornix-right-custom.uf2 --family nrf52840
 ```
+
+> **注意**: 書き込む前に必ず純正の `cornix-left.uf2` / `cornix-right.uf2` をバックアップとして手元に残してください。
