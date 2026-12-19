@@ -53,7 +53,11 @@ pub async fn run_rmk_split_peripheral<
     }
 
     #[cfg(feature = "_ble")]
-    crate::split::ble::peripheral::initialize_nrf_ble_split_peripheral_and_run(id, stack, storage).await;
+    embassy_futures::join::join(
+        crate::split::ble::peripheral::initialize_nrf_ble_split_peripheral_and_run(id, stack, storage),
+        crate::cornix_led::run_led_driver(false),
+    )
+    .await;
 }
 
 /// The split peripheral instance.
@@ -114,6 +118,9 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             // Publish Layer to CONTROLLER_CHANNEL
                             #[cfg(feature = "controller")]
                             send_controller_event(&mut controller_pub, ControllerEvent::Layer(layer));
+                        }
+                        SplitMessage::LedStatus(rgb6) => {
+                            crate::cornix_led::set_local_leds(rgb6);
                         }
                         _ => (),
                     },

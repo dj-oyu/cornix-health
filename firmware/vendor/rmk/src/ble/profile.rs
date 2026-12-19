@@ -380,6 +380,7 @@ impl<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> ProfileMan
             .await;
 
         info!("Switched to BLE profile: {}", profile);
+        crate::cornix_led::notify_bt_profile(profile);
 
         #[cfg(feature = "controller")]
         send_controller_event(&mut self.controller_pub, ControllerEvent::BleProfile(profile));
@@ -434,8 +435,12 @@ impl<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> ProfileMan
                             let current = CONNECTION_TYPE.load(Ordering::SeqCst);
                             let updated = 1 - current;
                             CONNECTION_TYPE.store(updated, Ordering::SeqCst);
-
                             info!("Switching connection type to: {}", updated);
+                            if updated == 1 {
+                                crate::cornix_led::notify_bt_profile(ACTIVE_PROFILE.load(Ordering::SeqCst));
+                            } else {
+                                crate::cornix_led::notify_usb_connected();
+                            }
 
                             #[cfg(feature = "controller")]
                             send_controller_event(&mut self.controller_pub, ControllerEvent::ConnectionType(updated));
@@ -446,6 +451,9 @@ impl<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> ProfileMan
                         }
                         BleProfileAction::SwitchProfileToBle(profile) => {
                             let mut changed = self.switch_profile(profile).await;
+                            if !changed {
+                                crate::cornix_led::notify_bt_profile(profile);
+                            }
                             if CONNECTION_TYPE.load(Ordering::SeqCst) != 1 {
                                 CONNECTION_TYPE.store(1, Ordering::SeqCst);
                                 info!("Switching connection type to: 1 (BLE)");
@@ -469,6 +477,11 @@ impl<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> ProfileMan
                             }
                             CONNECTION_TYPE.store(updated, Ordering::SeqCst);
                             info!("Setting connection type to: {}", updated);
+                            if updated == 1 {
+                                crate::cornix_led::notify_bt_profile(ACTIVE_PROFILE.load(Ordering::SeqCst));
+                            } else {
+                                crate::cornix_led::notify_usb_connected();
+                            }
                             #[cfg(feature = "controller")]
                             send_controller_event(&mut self.controller_pub, ControllerEvent::ConnectionType(updated));
                             #[cfg(feature = "storage")]

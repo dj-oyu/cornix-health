@@ -38,4 +38,6 @@ pub(crate) enum SplitMessage {
     KeyboardIndicator(u8),
     /// Layer number from central to peripheral
     Layer(u8),
+    /// 2x RGB LED status colors [r0, g0, b0, r1, g1, b1] from central to peripheral
+    LedStatus([u8; 6]),
 }

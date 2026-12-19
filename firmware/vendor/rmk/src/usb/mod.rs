@@ -265,6 +265,7 @@ impl Handler for UsbDeviceHandler {
         if configured {
             CONNECTION_STATE.store(ConnectionState::Connected.into(), Ordering::Release);
             crate::telemetry::set_usb_configured(true);
+            crate::cornix_led::notify_usb_connected();
             USB_ENABLED.signal(());
             info!("Device configured, it may now draw up to the configured current from Vbus.")
         } else {

@@ -2,7 +2,7 @@
 //!
 use core::sync::atomic::Ordering;
 
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either4, select4};
 use embassy_time::{Instant, Timer};
 #[cfg(all(feature = "storage", feature = "_ble"))]
 use {crate::channel::FLASH_CHANNEL, crate::split::ble::PeerAddress, crate::storage::FlashOperationMessage};
@@ -74,6 +74,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 _ => error!("SplitDriver write error: {:?}", e),
             }
         }
+        // Sync current right-half LED colors on connect
+        let initial_leds = crate::cornix_led::get_right_leds_bytes();
+        let _ = self.transceiver.write(&SplitMessage::LedStatus(initial_leds)).await;
 
         let mut last_sync_time = Instant::now();
         let mut subscriber = CONTROLLER_CHANNEL
@@ -86,14 +89,15 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             let wait_time = if elapsed >= 3000 { 1 } else { 3000 - elapsed };
 
             // Read the message from peripheral, or sync the connection state every 1000ms.
-            match select3(
+            match select4(
                 self.read_event(),
                 subscriber.next_message_pure(),
                 Timer::after_millis(wait_time),
+                crate::cornix_led::PERIPHERAL_LED_SIGNAL.wait(),
             )
             .await
             {
-                Either3::First(event) => match event {
+                Either4::First(event) => match event {
                     Event::Key(key_event) => KEY_EVENT_CHANNEL.send(key_event).await,
                     Event::Battery(val) => {
                         crate::telemetry::update_peripheral_battery(self.id, val);
@@ -105,7 +109,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                         EVENT_CHANNEL.send(event).await;
                     }
                 },
-                Either3::Second(controller_msg) => {
+                Either4::Second(controller_msg) => {
                     match controller_msg {
                         #[cfg(feature = "_ble")]
                         ControllerEvent::ClearPeer => {
@@ -158,7 +162,7 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                         _ => {}
                     }
                 }
-                Either3::Third(_) => {
+                Either4::Third(_) => {
                     // Timer elapsed, sync the connection state
                     conn_state = CONNECTION_STATE.load(Ordering::Acquire);
                     trace!("Syncing connection state to peripheral: {}", conn_state);
@@ -169,6 +173,15 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                         }
                     }
                     last_sync_time = Instant::now();
+                }
+                Either4::Fourth(()) => {
+                    let rgb6 = crate::cornix_led::get_right_leds_bytes();
+                    if let Err(e) = self.transceiver.write(&SplitMessage::LedStatus(rgb6)).await {
+                        match e {
+                            SplitDriverError::Disconnected => return,
+                            _ => error!("SplitDriver write error: {:?}", e),
+                        }
+                    }
                 }
             }
         }

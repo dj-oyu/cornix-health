@@ -309,6 +309,9 @@ pub(crate) async fn run_ble<
     #[cfg(feature = "_no_usb")]
     let background_task = join(ble_task(runner), left_delay_task);
 
+    let led_task = crate::cornix_led::run_central_led_manager();
+    let background_task = join(background_task, led_task);
+
     // Main loop
     join(background_task, async {
         #[cfg(feature = "controller")]

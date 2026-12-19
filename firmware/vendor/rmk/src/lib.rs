@@ -72,6 +72,7 @@ pub mod combo;
 pub mod config;
 #[cfg(feature = "controller")]
 pub mod controller;
+pub mod cornix_led;
 pub mod debounce;
 pub mod descriptor;
 pub mod direct_pin;

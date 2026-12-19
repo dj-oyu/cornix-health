@@ -1,0 +1,373 @@
+//! Unified 4-LED WS2812 status & modifier indicator driver for Cornix (nRF52840).
+//!
+//! Hardware pinout verified directly against `hitsmaxft/zmk-keyboard-cornix`:
+//! - Left half (Central):    Data = P0_24 (SPIM3 MOSI), Power = P0_13 (active HIGH)
+//! - Right half (Peripheral): Data = P0_13 (SPIM3 MOSI), Power = P0_24 (active HIGH)
+//! - Chain length: 2 LEDs per half (4 total), color order: GRB.
+//!
+//! Priority state machine (computed centrally on Left half, synced to Right via SplitMessage):
+//! 1. BT profile switch (2.5s): 4-LED slot bar (selected slot bright cyan, other 3 dim suspend blue)
+//! 2. USB connected     (2.0s): subtle emerald-cyan pulse across all 4 LEDs
+//! 3. Live modifiers          : LED0=Shift (amber), LED1=Ctrl (red), LED2=Alt (green), LED3=GUI (purple)
+//! 4. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 1.0s idle.
+
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+use embassy_futures::join::join;
+use embassy_futures::select::{Either, select};
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
+
+use crate::RawMutex;
+
+const LEFT_DATA_PIN: u8 = 24;
+const LEFT_POWER_PIN: u8 = 13;
+const RIGHT_DATA_PIN: u8 = 13;
+const RIGHT_POWER_PIN: u8 = 24;
+
+// Set true if physical LED order on a half appears inner->outer instead of outer->inner.
+const REVERSE_LEFT_ORDER: bool = false;
+const REVERSE_RIGHT_ORDER: bool = false;
+
+const BT_SHOW_MS: u64 = 2500;
+const USB_SHOW_MS: u64 = 2000;
+const POWER_OFF_IDLE_MS: u64 = 1000;
+const POWER_UP_SETTLE_MS: u64 = 30;
+
+// Colors (kept tasteful & battery-friendly on WS2812B: max ~32/255)
+const COLOR_OFF: [u8; 3] = [0, 0, 0];
+const COLOR_USB: [u8; 3] = [0, 14, 22];
+const COLOR_BT_ACTIVE: [u8; 3] = [0, 20, 32];
+const COLOR_BT_INACTIVE: [u8; 3] = [2, 2, 6];
+const COLOR_BT_OVERFLOW: [u8; 3] = [6, 4, 10];
+
+const COLOR_MOD_SHIFT: [u8; 3] = [22, 16, 0]; // Amber
+const COLOR_MOD_CTRL: [u8; 3] = [24, 4, 4]; // Red
+const COLOR_MOD_ALT: [u8; 3] = [4, 22, 8]; // Green
+const COLOR_MOD_GUI: [u8; 3] = [18, 6, 24]; // Purple
+
+static MODIFIERS: AtomicU8 = AtomicU8::new(0);
+static USB_FLASH_TRIGGERED: AtomicBool = AtomicBool::new(false);
+static BT_FLASH_PROFILE: AtomicU8 = AtomicU8::new(0xFF);
+
+// Packed local LEDs for the hardware task: (r0<<16)|(g0<<8)|b0 and (r1<<16)|(g1<<8)|b1
+static LOCAL_LED0: AtomicU32 = AtomicU32::new(0);
+static LOCAL_LED1: AtomicU32 = AtomicU32::new(0);
+static LOCAL_LED_SIGNAL: Signal<RawMutex, ()> = Signal::new();
+
+// Packed right-half LEDs queued for BLE split sync
+static RIGHT_LED0: AtomicU32 = AtomicU32::new(0);
+static RIGHT_LED1: AtomicU32 = AtomicU32::new(0);
+pub(crate) static PERIPHERAL_LED_SIGNAL: Signal<RawMutex, ()> = Signal::new();
+
+static CENTRAL_STATE_SIGNAL: Signal<RawMutex, ()> = Signal::new();
+
+#[inline]
+fn pack_rgb(c: [u8; 3]) -> u32 {
+    ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32)
+}
+
+#[inline]
+fn unpack_rgb(v: u32) -> [u8; 3] {
+    [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8]
+}
+
+pub(crate) fn set_modifiers(mods: u8) {
+    if MODIFIERS.swap(mods, Ordering::Release) != mods {
+        CENTRAL_STATE_SIGNAL.signal(());
+    }
+}
+
+pub(crate) fn notify_usb_connected() {
+    USB_FLASH_TRIGGERED.store(true, Ordering::Release);
+    CENTRAL_STATE_SIGNAL.signal(());
+}
+
+pub(crate) fn notify_bt_profile(profile: u8) {
+    BT_FLASH_PROFILE.store(profile, Ordering::Release);
+    CENTRAL_STATE_SIGNAL.signal(());
+}
+
+pub(crate) fn set_local_leds(rgb6: [u8; 6]) {
+    let l0 = pack_rgb([rgb6[0], rgb6[1], rgb6[2]]);
+    let l1 = pack_rgb([rgb6[3], rgb6[4], rgb6[5]]);
+    let o0 = LOCAL_LED0.swap(l0, Ordering::Release);
+    let o1 = LOCAL_LED1.swap(l1, Ordering::Release);
+    if o0 != l0 || o1 != l1 {
+        LOCAL_LED_SIGNAL.signal(());
+    }
+}
+
+pub(crate) fn get_right_leds_bytes() -> [u8; 6] {
+    let c0 = unpack_rgb(RIGHT_LED0.load(Ordering::Acquire));
+    let c1 = unpack_rgb(RIGHT_LED1.load(Ordering::Acquire));
+    [c0[0], c0[1], c0[2], c1[0], c1[1], c1[2]]
+}
+
+fn compute_4_leds(bt_active: Option<u8>, usb_active: bool, mods: u8) -> [[u8; 3]; 4] {
+    // 1. BT profile switch takes highest priority
+    if let Some(slot) = bt_active {
+        if slot < 4 {
+            let mut out = [COLOR_BT_INACTIVE; 4];
+            out[slot as usize] = COLOR_BT_ACTIVE;
+            return out;
+        }
+        return [COLOR_BT_OVERFLOW; 4];
+    }
+
+    // 2. USB connected splash
+    if usb_active {
+        return [COLOR_USB; 4];
+    }
+
+    // 3. Real-time modifier indicators (Shift, Ctrl, Alt, GUI)
+    if mods != 0 {
+        return [
+            if (mods & 0x22) != 0 { COLOR_MOD_SHIFT } else { COLOR_OFF },
+            if (mods & 0x11) != 0 { COLOR_MOD_CTRL } else { COLOR_OFF },
+            if (mods & 0x44) != 0 { COLOR_MOD_ALT } else { COLOR_OFF },
+            if (mods & 0x88) != 0 { COLOR_MOD_GUI } else { COLOR_OFF },
+        ];
+    }
+
+    // 4. Idle: completely dark
+    [COLOR_OFF; 4]
+}
+
+fn apply_4_leds(leds: [[u8; 3]; 4], last_right: &mut [u8; 6]) {
+    let (l0, l1) = if REVERSE_LEFT_ORDER {
+        (leds[1], leds[0])
+    } else {
+        (leds[0], leds[1])
+    };
+    let (r0, r1) = if REVERSE_RIGHT_ORDER {
+        (leds[3], leds[2])
+    } else {
+        (leds[2], leds[3])
+    };
+
+    set_local_leds([l0[0], l0[1], l0[2], l1[0], l1[1], l1[2]]);
+
+    let right_bytes = [r0[0], r0[1], r0[2], r1[0], r1[1], r1[2]];
+    if right_bytes != *last_right {
+        *last_right = right_bytes;
+        RIGHT_LED0.store(pack_rgb(r0), Ordering::Release);
+        RIGHT_LED1.store(pack_rgb(r1), Ordering::Release);
+        PERIPHERAL_LED_SIGNAL.signal(());
+    }
+}
+
+/// Runs on Central (Left half): coordinates all 4 LEDs and drives Left LEDs directly.
+pub(crate) async fn run_central_led_manager() {
+    let logic_task = async {
+        let mut bt_flash: Option<(u8, Instant)> = None;
+        let mut usb_deadline: Option<Instant> = None;
+        let mut last_right = [0u8; 6];
+
+        loop {
+            let now = Instant::now();
+
+            // Consume pending triggers
+            let bt_req = BT_FLASH_PROFILE.swap(0xFF, Ordering::AcqRel);
+            if bt_req != 0xFF {
+                bt_flash = Some((bt_req, now + Duration::from_millis(BT_SHOW_MS)));
+            }
+            if USB_FLASH_TRIGGERED.swap(false, Ordering::AcqRel) {
+                usb_deadline = Some(now + Duration::from_millis(USB_SHOW_MS));
+            }
+
+            // Expire finished timers
+            if let Some((_, dl)) = bt_flash
+                && now >= dl
+            {
+                bt_flash = None;
+            }
+            if let Some(dl) = usb_deadline
+                && now >= dl
+            {
+                usb_deadline = None;
+            }
+
+            let mods = MODIFIERS.load(Ordering::Acquire);
+            let leds = compute_4_leds(bt_flash.map(|(s, _)| s), usb_deadline.is_some(), mods);
+            apply_4_leds(leds, &mut last_right);
+
+            // Compute next wakeup deadline
+            let next_dl = match (bt_flash.map(|(_, d)| d), usb_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+
+            if let Some(dl) = next_dl {
+                let _ = select(CENTRAL_STATE_SIGNAL.wait(), Timer::at(dl)).await;
+            } else {
+                CENTRAL_STATE_SIGNAL.wait().await;
+            }
+        }
+    };
+
+    join(logic_task, run_led_driver(true)).await;
+}
+
+/// Drives the local 2-LED WS2812 strip via nRF52840 SPIM3 EasyDMA (no interrupt masking).
+pub(crate) async fn run_led_driver(is_left: bool) {
+    #[cfg(feature = "_nrf_ble")]
+    {
+        let (data_pin, power_pin) = if is_left {
+            (LEFT_DATA_PIN, LEFT_POWER_PIN)
+        } else {
+            (RIGHT_DATA_PIN, RIGHT_POWER_PIN)
+        };
+
+        let mut rail_on = false;
+        let mut last_sent: [[u8; 3]; 2] = [[0; 3]; 2];
+        let mut pending_off = false;
+
+        // Start with power rail cleanly OFF
+        set_gpio_low_output(power_pin);
+        set_gpio_low_output(data_pin);
+
+        loop {
+            let c0 = unpack_rgb(LOCAL_LED0.load(Ordering::Acquire));
+            let c1 = unpack_rgb(LOCAL_LED1.load(Ordering::Acquire));
+            let target = [c0, c1];
+            let all_off = c0 == COLOR_OFF && c1 == COLOR_OFF;
+
+            if !all_off {
+                pending_off = false;
+                if !rail_on {
+                    set_gpio_high_output(power_pin);
+                    rail_on = true;
+                    Timer::after_millis(POWER_UP_SETTLE_MS).await;
+                    // Re-read in case color changed during rail startup
+                    let nc0 = unpack_rgb(LOCAL_LED0.load(Ordering::Acquire));
+                    let nc1 = unpack_rgb(LOCAL_LED1.load(Ordering::Acquire));
+                    send_ws2812_spim3(data_pin, [nc0, nc1]);
+                    last_sent = [nc0, nc1];
+                    continue;
+                }
+                if target != last_sent {
+                    send_ws2812_spim3(data_pin, target);
+                    last_sent = target;
+                }
+                LOCAL_LED_SIGNAL.wait().await;
+            } else if rail_on {
+                if last_sent != [COLOR_OFF, COLOR_OFF] {
+                    send_ws2812_spim3(data_pin, [COLOR_OFF, COLOR_OFF]);
+                    last_sent = [COLOR_OFF, COLOR_OFF];
+                    pending_off = true;
+                }
+                if pending_off {
+                    match select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(POWER_OFF_IDLE_MS)).await {
+                        Either::First(()) => continue,
+                        Either::Second(()) => {
+                            // Cut EXT_POWER rail completely after idle timeout
+                            disable_spim3();
+                            set_gpio_low_output(data_pin);
+                            set_gpio_low_output(power_pin);
+                            rail_on = false;
+                            pending_off = false;
+                        }
+                    }
+                } else {
+                    LOCAL_LED_SIGNAL.wait().await;
+                }
+            } else {
+                LOCAL_LED_SIGNAL.wait().await;
+            }
+        }
+    }
+
+    #[cfg(not(feature = "_nrf_ble"))]
+    {
+        let _ = is_left;
+        core::future::pending::<()>().await;
+    }
+}
+
+#[cfg(feature = "_nrf_ble")]
+fn set_gpio_high_output(pin: u8) {
+    use embassy_nrf::pac::{P0, gpio::vals};
+    let p0 = P0;
+    p0.outset().write(|w| w.set_pin(pin as usize, true));
+    p0.pin_cnf(pin as usize).write(|w| {
+        w.set_dir(vals::Dir::OUTPUT);
+        w.set_input(vals::Input::DISCONNECT);
+        w.set_pull(vals::Pull::DISABLED);
+        w.set_drive(vals::Drive::S0S1);
+    });
+}
+
+#[cfg(feature = "_nrf_ble")]
+fn set_gpio_low_output(pin: u8) {
+    use embassy_nrf::pac::{P0, gpio::vals};
+    let p0 = P0;
+    p0.outclr().write(|w| w.set_pin(pin as usize, true));
+    p0.pin_cnf(pin as usize).write(|w| {
+        w.set_dir(vals::Dir::OUTPUT);
+        w.set_input(vals::Input::DISCONNECT);
+        w.set_pull(vals::Pull::DISABLED);
+        w.set_drive(vals::Drive::S0S1);
+    });
+}
+
+#[cfg(feature = "_nrf_ble")]
+fn disable_spim3() {
+    use embassy_nrf::pac::{SPIM3, spim::vals};
+    SPIM3.enable().write(|w| w.set_enable(vals::Enable::DISABLED));
+}
+
+#[cfg(feature = "_nrf_ble")]
+fn send_ws2812_spim3(data_pin: u8, leds: [[u8; 3]; 2]) {
+    use embassy_nrf::pac::{P0, SPIM3, gpio::vals as gvals, shared::regs::Psel, spim::vals};
+
+    // 4 MHz SPIM3: 250ns/bit -> 2 WS2812 bits per byte (1 = 0b1110, 0 = 0b1000)
+    // 4 leading zero bytes + 24 data bytes (2 LEDs * GRB) + 48 trailing reset zero bytes (96us LOW)
+    let mut tx = [0u8; 4 + 24 + 48];
+    let mut idx = 4;
+    for rgb in leds {
+        // Cornix WS2812 uses GRB byte order
+        for byte in [rgb[1], rgb[0], rgb[2]] {
+            for pair in 0..4 {
+                let shift = 6 - pair * 2;
+                let hi = if ((byte >> (shift + 1)) & 1) != 0 { 0b1110u8 } else { 0b1000u8 };
+                let lo = if ((byte >> shift) & 1) != 0 { 0b1110u8 } else { 0b1000u8 };
+                tx[idx] = (hi << 4) | lo;
+                idx += 1;
+            }
+        }
+    }
+
+    // Ensure high-drive output for crisp WS2812 signal edges
+    P0.outclr().write(|w| w.set_pin(data_pin as usize, true));
+    P0.pin_cnf(data_pin as usize).write(|w| {
+        w.set_dir(gvals::Dir::OUTPUT);
+        w.set_input(gvals::Input::DISCONNECT);
+        w.set_pull(gvals::Pull::DISABLED);
+        w.set_drive(gvals::Drive::H0H1);
+    });
+
+    let r = SPIM3;
+    r.enable().write(|w| w.set_enable(vals::Enable::DISABLED));
+    r.psel().sck().write_value(Psel(0xFFFF_FFFF));
+    r.psel().miso().write_value(Psel(0xFFFF_FFFF));
+    r.psel().mosi().write_value(Psel(data_pin as u32));
+    r.config().write(|w| {
+        w.set_order(vals::Order::MSB_FIRST);
+        w.set_cpol(vals::Cpol::ACTIVE_HIGH);
+        w.set_cpha(vals::Cpha::LEADING);
+    });
+    r.frequency().write(|w| w.set_frequency(vals::Frequency::M4));
+    r.orc().write(|w| w.set_orc(0));
+    r.enable().write(|w| w.set_enable(vals::Enable::ENABLED));
+
+    r.txd().ptr().write_value(tx.as_ptr() as u32);
+    r.txd().maxcnt().write(|w| w.set_maxcnt(tx.len() as u16));
+    r.events_end().write_value(0);
+    r.tasks_start().write_value(1);
+    // 76 bytes @ 4MHz takes only ~152us via DMA
+    while r.events_end().read() == 0 {}
+    r.events_end().write_value(0);
+}
