@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 mod cornix;
+mod hid;
 mod icon;
 mod tray;
 
+use config::{AppConfig, BT_SLOTS};
 use cornix::CornixStatus;
+use hid::{HidClient, HidCommand, HidEvent, TelemetrySnapshot};
 use iced::time::{self, Duration};
-use iced::widget::{button, column, container, progress_bar, row, space, text};
+use iced::widget::{button, column, container, progress_bar, row, space, text, text_input};
 use iced::window::{self, Mode};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Task, Theme,
@@ -15,14 +19,33 @@ use std::time::Instant;
 use tray::{TrayAction, TrayController};
 
 const POLL_INTERVAL_SECS: u64 = 3;
-const TRAY_TICK_MS: u64 = 120;
+const UI_TICK_MS: u64 = 50;
 
 const COLOR_OK: Color = Color::from_rgb(0.28, 0.84, 0.56);
+const COLOR_BLUE: Color = Color::from_rgb(0.42, 0.64, 1.0);
 const COLOR_WARN: Color = Color::from_rgb(0.95, 0.72, 0.28);
 const COLOR_ERR: Color = Color::from_rgb(0.96, 0.42, 0.48);
 const COLOR_MUTED: Color = Color::from_rgb(0.58, 0.63, 0.74);
 const COLOR_CARD_BG: Color = Color::from_rgb(0.14, 0.16, 0.22);
 const COLOR_CARD_BORDER: Color = Color::from_rgb(0.22, 0.25, 0.34);
+const COLOR_PILL_OFF: Color = Color::from_rgb(0.10, 0.11, 0.16);
+const COLOR_PILL_HELD: Color = Color::from_rgb(0.20, 0.31, 0.48);
+
+pub fn layer_label(layer: u8) -> &'static str {
+    match layer {
+        0 => "L0 Base",
+        1 => "L1 数字",
+        2 => "L2 矢印",
+        3 => "L3 記号",
+        4 => "L4 F / BT",
+        5 => "L5 数字ロック",
+        6 => "L6 記号ロック",
+        7 => "L7",
+        8 => "L8",
+        9 => "L9",
+        _ => "L?",
+    }
+}
 
 fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().collect();
@@ -41,6 +64,24 @@ fn main() -> iced::Result {
         println!("bat_updated:   {:?}", s.battery_updated_at);
         println!("checked_at:    {}", s.last_checked_at);
         println!("error:         {:?}", s.probe_error);
+
+        if let Some(t) = hid::probe_once() {
+            println!("--- custom HID telemetry (0xFF61:0x61) ---");
+            println!("proto_ver:     {}", t.protocol_version);
+            println!("active_layer:  {} ({})", t.active_layer, layer_label(t.active_layer));
+            println!("default_layer: {}", t.default_layer);
+            println!("layer_mask:    0b{:010b}", t.layer_mask);
+            println!("left_battery:  {:?}% ({:?} mV)", t.left_bat_pct, t.left_bat_mv);
+            println!("right_battery: {:?}% ({:?} mV)", t.right_bat_pct, t.right_bat_mv);
+            println!("conn_mode:     {} ({})", t.conn_mode, if t.conn_mode == 0 { "USB" } else { "BLE" });
+            println!("ble_profile:   {}/{}", t.active_ble_profile, t.ble_profiles_num);
+            println!("split_conn:    {}", t.split_connected);
+            println!("ble_host_conn: {}", t.ble_host_connected);
+            println!("usb_cfg:       {}", t.usb_configured);
+            println!("uptime_secs:   {}", t.uptime_secs);
+        } else {
+            println!("hid_telemetry: None (custom FW health-0.2+ not detected on USB)");
+        }
         return Ok(());
     }
 
@@ -55,7 +96,7 @@ fn main() -> iced::Result {
     .theme(Theme::TokyoNight)
     .default_font(Font::with_name("Yu Gothic UI"))
     .window(window::Settings {
-        size: Size::new(420.0, 355.0),
+        size: Size::new(450.0, 560.0),
         visible: start_visible,
         exit_on_close_request: false,
         icon: icon::window_icon(),
@@ -67,6 +108,12 @@ fn main() -> iced::Result {
 
 struct App {
     status: CornixStatus,
+    telemetry: Option<TelemetrySnapshot>,
+    hid_connected: bool,
+    hid_client: HidClient,
+    hid_error: Option<String>,
+    config: AppConfig,
+    config_notice: Option<String>,
     tray: Option<TrayController>,
     tray_error: Option<String>,
     window_visible: bool,
@@ -74,26 +121,37 @@ struct App {
     last_refresh: Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Message {
     Tick,
     Refresh,
     WindowIdResolved(Option<window::Id>),
     CloseRequested(window::Id),
     ToggleWindow,
+    SetOutputMode(u8),
+    SwitchBtProfile(u8),
+    EditBtName(usize, String),
     Quit,
 }
 
 impl App {
     fn new(start_visible: bool) -> (Self, Task<Message>) {
         let status = cornix::read_status();
-        let (tray, tray_error) = match TrayController::new(&status) {
+        let config = AppConfig::load();
+        let hid_client = HidClient::spawn();
+        let (tray, tray_error) = match TrayController::new(&status, None) {
             Ok(t) => (Some(t), None),
             Err(e) => (None, Some(e)),
         };
 
         let app = Self {
             status,
+            telemetry: None,
+            hid_connected: false,
+            hid_client,
+            hid_error: None,
+            config,
+            config_notice: None,
             tray,
             tray_error,
             window_visible: start_visible,
@@ -107,8 +165,13 @@ impl App {
     fn refresh_now(&mut self) {
         self.status = cornix::read_status();
         self.last_refresh = Instant::now();
+        self.hid_client.send(HidCommand::RequestHealth);
+        self.sync_tray();
+    }
+
+    fn sync_tray(&mut self) {
         if let Some(tray) = &mut self.tray {
-            tray.update(&self.status);
+            tray.update(&self.status, self.telemetry.as_ref());
         }
     }
 
@@ -133,9 +196,62 @@ impl App {
                 self.refresh_now();
                 Task::none()
             }
+            Message::SetOutputMode(mode) => {
+                self.hid_error = None;
+                self.hid_client.send(HidCommand::SetConnectionType(mode));
+                Task::none()
+            }
+            Message::SwitchBtProfile(profile) => {
+                self.hid_error = None;
+                self.hid_client.send(HidCommand::SetBleProfile {
+                    profile,
+                    switch_to_ble: true,
+                });
+                Task::none()
+            }
+            Message::EditBtName(idx, value) => {
+                if idx < BT_SLOTS {
+                    self.config.bt_names[idx] = value;
+                    self.config_notice = match self.config.save() {
+                        Ok(()) => Some("愛称を自動保存しました".to_string()),
+                        Err(e) => Some(format!("保存失敗: {e}")),
+                    };
+                }
+                Task::none()
+            }
             Message::Tick => {
+                let mut tray_dirty = false;
+                for ev in self.hid_client.drain_events() {
+                    match ev {
+                        HidEvent::Connected => {
+                            self.hid_connected = true;
+                            self.hid_error = None;
+                            tray_dirty = true;
+                        }
+                        HidEvent::Disconnected => {
+                            self.hid_connected = false;
+                            self.telemetry = None;
+                            tray_dirty = true;
+                        }
+                        HidEvent::Snapshot(snap) => {
+                            self.hid_connected = true;
+                            self.telemetry = Some(snap);
+                            tray_dirty = true;
+                        }
+                        HidEvent::Error(e) => {
+                            self.hid_error = Some(e);
+                        }
+                    }
+                }
+
                 if self.last_refresh.elapsed() >= Duration::from_secs(POLL_INTERVAL_SECS) {
-                    self.refresh_now();
+                    self.status = cornix::read_status();
+                    self.last_refresh = Instant::now();
+                    tray_dirty = true;
+                }
+
+                if tray_dirty {
+                    self.sync_tray();
                 }
 
                 let actions = self
@@ -156,7 +272,6 @@ impl App {
             }
             Message::CloseRequested(id) => {
                 self.window_id = Some(id);
-                // Keep resident in tray when a tray icon is active; otherwise exit normally.
                 if self.tray.is_some() {
                     self.hide_window(id)
                 } else {
@@ -175,7 +290,6 @@ impl App {
                 }
             }
             Message::Quit => {
-                // Drop tray icon cleanly before exiting
                 self.tray = None;
                 if let Some(id) = self.window_id {
                     window::close(id)
@@ -188,164 +302,398 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            time::every(Duration::from_millis(TRAY_TICK_MS)).map(|_| Message::Tick),
+            time::every(Duration::from_millis(UI_TICK_MS)).map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
         ])
     }
 
     fn view(&self) -> Element<'_, Message> {
         let s = &self.status;
+        let t = self.telemetry.as_ref();
 
         // Header
+        let mode_subtitle = if let Some(snap) = t {
+            format!(
+                "カスタムFW v{} 接続中 / リアルタイム Push ({})",
+                snap.protocol_version, s.last_checked_at
+            )
+        } else {
+            format!(
+                "標準PnP監視 ({}秒ごと自動更新 / 最終 {})",
+                POLL_INTERVAL_SECS, s.last_checked_at
+            )
+        };
         let header = row![
             column![
-                text("Cornix Health").size(22),
-                text(format!(
-                    "最終確認 {} ({}秒ごと自動更新)",
-                    s.last_checked_at, POLL_INTERVAL_SECS
-                ))
-                .size(11)
-                .color(COLOR_MUTED),
+                text("Cornix Health").size(21),
+                text(mode_subtitle).size(10).color(if t.is_some() {
+                    COLOR_OK
+                } else {
+                    COLOR_MUTED
+                }),
             ]
             .spacing(2),
             space::horizontal(),
-            button(text("更新").size(13)).on_press(Message::Refresh),
+            button(text("更新").size(12)).on_press(Message::Refresh),
         ]
         .align_y(Alignment::Center);
 
-        // USB card
+        // Connection row
         let usb_color = if s.usb_connected { COLOR_OK } else { COLOR_MUTED };
         let usb_text = if s.usb_connected { "接続中" } else { "未接続" };
-        let usb_sub = if s.usb_connected {
-            "VID_E118 / PID_0001"
-        } else {
-            "ケーブル未検出"
+        let usb_sub = match t {
+            Some(snap) if snap.conn_mode == 0 => "出力優先: USB",
+            Some(_) => "給電 / テレメトリ中",
+            None if s.usb_connected => "VID_E118 / PID_0001",
+            None => "ケーブル未検出",
         };
         let usb_card = status_card("USB", usb_text, usb_sub, usb_color);
 
-        // BLE card
-        let (ble_text, ble_sub, ble_color) = if s.ble_connected {
-            ("接続中", "リアルタイム取得可", COLOR_OK)
+        let (ble_text, ble_sub, ble_color) = if let Some(snap) = t {
+            let split_txt = if snap.split_connected {
+                "L↔R 接続中"
+            } else {
+                "L↔R 切断"
+            };
+            if snap.ble_host_connected {
+                ("BLE 接続中", split_txt, COLOR_OK)
+            } else if snap.conn_mode == 1 {
+                ("アドバタイズ中", split_txt, COLOR_WARN)
+            } else {
+                ("待機中 (USB優先)", split_txt, COLOR_BLUE)
+            }
+        } else if s.ble_connected {
+            ("接続中", "BLE リアルタイム可", COLOR_OK)
         } else if s.ble_paired {
             ("切断", "USB 優先時は切断", COLOR_WARN)
         } else {
-            ("未ペアリング", "BT 設定で接続すると取得可", COLOR_MUTED)
+            ("未ペアリング", "BT 設定で接続可", COLOR_MUTED)
         };
-        let ble_card = status_card("BLE", ble_text, ble_sub, ble_color);
+        let ble_card = status_card("BLE / Split", ble_text, ble_sub, ble_color);
 
-        // Battery card
-        let pct_value = s.battery_percent.unwrap_or(0) as f32;
-        let bat_label = match s.battery_percent {
-            Some(p) => format!("{p}%"),
-            None => "--%".to_string(),
-        };
-        let bat_color = match s.battery_percent {
-            Some(p) if p >= 50 => COLOR_OK,
-            Some(p) if p >= 20 => COLOR_WARN,
-            Some(_) => COLOR_ERR,
-            None => COLOR_MUTED,
-        };
-        let bat_note = if s.ble_connected {
-            "BLE リアルタイム値"
-        } else if s.ble_paired && s.battery_percent.is_some() {
-            "BLE 最終接続時のキャッシュ値"
+        // Battery L / R cards
+        let (l_pct, l_line1, l_line2) = if let Some(snap) = t {
+            let mv_str = snap
+                .left_bat_mv
+                .map(|mv| format!("{:.2} V", mv as f32 / 1000.0))
+                .unwrap_or_else(|| "計測待ち".to_string());
+            (
+                snap.left_bat_pct,
+                mv_str,
+                if snap.left_bat_pct.is_some() {
+                    "リアルタイム (USB HID)"
+                } else {
+                    "初回ADC待ち (数秒)"
+                }
+                .to_string(),
+            )
         } else {
-            "残量データ未取得"
+            let note = if s.ble_connected {
+                "BLE リアルタイム値"
+            } else if s.ble_paired && s.battery_percent.is_some() {
+                "BLE キャッシュ値"
+            } else {
+                "残量データ未取得"
+            };
+            let upd = s
+                .battery_updated_at
+                .as_deref()
+                .map(|u| format!("更新: {u}"))
+                .unwrap_or_else(|| "更新: --".to_string());
+            (s.battery_percent, note.to_string(), upd)
         };
-        let updated_line = s
-            .battery_updated_at
-            .as_deref()
-            .map(|t| format!("更新: {t}"))
-            .unwrap_or_else(|| "更新: --".to_string());
 
-        let bar = progress_bar(0.0..=100.0, pct_value)
-            .girth(10)
-            .style(move |_theme: &Theme| progress_bar::Style {
-                background: Background::Color(Color::from_rgb(0.10, 0.11, 0.16)),
-                bar: Background::Color(bat_color),
-                border: Border::default().rounded(5),
-            });
+        let (r_pct, r_line1, r_line2) = if let Some(snap) = t {
+            let mv_str = snap
+                .right_bat_mv
+                .map(|mv| format!("{:.2} V", mv as f32 / 1000.0))
+                .unwrap_or_else(|| {
+                    if snap.split_connected {
+                        "受信待ち (最大30秒)".to_string()
+                    } else {
+                        "右半分 未接続".to_string()
+                    }
+                });
+            let state_str = if snap.right_bat_pct.is_some() {
+                "リアルタイム (BLE Split)"
+            } else if snap.split_connected {
+                "L↔R 接続済み"
+            } else {
+                "電源/ペアリング確認"
+            };
+            (snap.right_bat_pct, mv_str, state_str.to_string())
+        } else {
+            (
+                None,
+                "V1.12 は個別送信未対応".to_string(),
+                "health-0.2 で個別表示".to_string(),
+            )
+        };
 
-        let battery_left_card = card(
-            column![
-                row![
-                    text("バッテリー L（本体）").size(12).color(COLOR_MUTED),
-                    space::horizontal(),
-                    text(bat_label).size(24).color(bat_color),
+        let battery_left_card = battery_card("バッテリー L（左）", l_pct, l_line1, l_line2);
+        let battery_right_card = battery_card("バッテリー R（右）", r_pct, r_line1, r_line2);
+
+        // Real-time Layer Card
+        let layer_card = if let Some(snap) = t {
+            let mut pills = row![].spacing(4);
+            for i in 0..10u8 {
+                let is_active = snap.active_layer == i;
+                let is_held = (snap.layer_mask & (1u16 << i)) != 0;
+                let is_default = snap.default_layer == i;
+                let bg = if is_active {
+                    COLOR_BLUE
+                } else if is_held {
+                    COLOR_PILL_HELD
+                } else {
+                    COLOR_PILL_OFF
+                };
+                let fg = if is_active {
+                    Color::from_rgb(0.08, 0.10, 0.14)
+                } else if is_held {
+                    Color::WHITE
+                } else {
+                    COLOR_MUTED
+                };
+                let border_color = if is_default {
+                    COLOR_OK
+                } else if is_active {
+                    COLOR_BLUE
+                } else {
+                    COLOR_CARD_BORDER
+                };
+                pills = pills.push(
+                    container(text(format!("{i}")).size(11).color(fg))
+                        .width(Length::Fill)
+                        .padding([4, 0])
+                        .center_x(Length::Fill)
+                        .style(move |_theme: &Theme| container::Style {
+                            background: Some(Background::Color(bg)),
+                            border: Border {
+                                color: border_color,
+                                width: if is_default { 1.5 } else { 1.0 },
+                                radius: 5.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+            card(
+                column![
+                    row![
+                        text("アクティブレイヤー").size(12).color(COLOR_MUTED),
+                        space::horizontal(),
+                        text(layer_label(snap.active_layer))
+                            .size(18)
+                            .color(COLOR_BLUE),
+                    ]
+                    .align_y(Alignment::Center),
+                    pills,
                 ]
-                .align_y(Alignment::Center),
-                bar,
-                text(bat_note).size(10).color(COLOR_MUTED),
-                text(updated_line).size(10).color(COLOR_MUTED),
-            ]
-            .spacing(6),
+                .spacing(8),
+            )
+        } else {
+            card(
+                column![
+                    row![
+                        text("アクティブレイヤー").size(12).color(COLOR_MUTED),
+                        space::horizontal(),
+                        text("--").size(16).color(COLOR_MUTED),
+                    ]
+                    .align_y(Alignment::Center),
+                    text("カスタムFW (health-0.2) を USB 接続すると 0ms で表示されます")
+                        .size(10)
+                        .color(COLOR_MUTED),
+                ]
+                .spacing(4),
+            )
+        };
+
+        // Output & BT Profile Switcher Card
+        let current_mode = t.map(|snap| snap.conn_mode);
+        let current_bt = t.map(|snap| snap.active_ble_profile);
+        let can_switch = self.hid_connected || s.ble_connected;
+
+        let usb_mode_btn = mode_button(
+            "USB 優先",
+            current_mode == Some(0),
+            can_switch,
+            Message::SetOutputMode(0),
+        );
+        let ble_mode_btn = mode_button(
+            "BLE 優先",
+            current_mode == Some(1),
+            can_switch,
+            Message::SetOutputMode(1),
         );
 
-        let right_bar = progress_bar(0.0..=100.0, 0.0)
-            .girth(10)
-            .style(|_theme: &Theme| progress_bar::Style {
-                background: Background::Color(Color::from_rgb(0.10, 0.11, 0.16)),
-                bar: Background::Color(COLOR_MUTED),
-                border: Border::default().rounded(5),
-            });
-
-        let battery_right_card = card(
-            column![
-                row![
-                    text("バッテリー R（右）").size(12).color(COLOR_MUTED),
-                    space::horizontal(),
-                    text("--%").size(24).color(COLOR_MUTED),
-                ]
-                .align_y(Alignment::Center),
-                right_bar,
-                text("V1.12 は個別送信未対応").size(10).color(COLOR_MUTED),
-                text("0x180F が 1 本のみ").size(10).color(COLOR_MUTED),
+        let mut bt_rows = column![
+            row![
+                text("接続先・プロファイル切替").size(12).color(COLOR_MUTED),
+                space::horizontal(),
+                usb_mode_btn,
+                ble_mode_btn,
             ]
-            .spacing(6),
-        );
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
 
-        let battery_row = row![battery_left_card, battery_right_card].spacing(10);
+        for i in 0..BT_SLOTS {
+            let is_selected = current_bt == Some(i as u8);
+            let dot_color = if is_selected && current_mode == Some(1) {
+                COLOR_OK
+            } else if is_selected {
+                COLOR_BLUE
+            } else {
+                COLOR_MUTED
+            };
+
+            let input = text_input("愛称を入力...", &self.config.bt_names[i])
+                .on_input(move |v| Message::EditBtName(i, v))
+                .size(12)
+                .padding([5, 8]);
+
+            let switch_label = if is_selected && current_mode == Some(1) {
+                "選択中"
+            } else {
+                "切替"
+            };
+            let mut switch_btn = button(text(switch_label).size(11)).padding([5, 10]);
+            if can_switch {
+                switch_btn = switch_btn.on_press(Message::SwitchBtProfile(i as u8));
+            }
+
+            bt_rows = bt_rows.push(
+                row![
+                    text(format!("BT{i}")).size(12).color(dot_color),
+                    input,
+                    switch_btn,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        if let Some(notice) = &self.config_notice {
+            bt_rows = bt_rows.push(text(notice).size(10).color(COLOR_MUTED));
+        }
+
+        let switcher_card = card(bt_rows);
 
         // Footer
         let mut footer_items = column![
-            text("× ボタンでトレイに収納 / 左クリックで表示切替")
-                .size(11)
+            text("× でトレイ収納 / 左クリック表示切替（vial.rocks と同時利用可）")
+                .size(10)
                 .color(COLOR_MUTED),
         ]
-        .spacing(4);
+        .spacing(3);
 
-        if let Some(mac) = &s.ble_mac {
+        if let Some(snap) = t {
+            let mins = snap.uptime_secs / 60;
+            let secs = snap.uptime_secs % 60;
+            footer_items = footer_items.push(
+                text(format!("稼働時間: {mins}分 {secs:02}秒"))
+                    .size(10)
+                    .color(COLOR_MUTED),
+            );
+        } else if let Some(mac) = &s.ble_mac {
             let dev_name = s.ble_name.as_deref().unwrap_or("Cornix");
             footer_items = footer_items.push(
                 text(format!("BLE デバイス: {dev_name} ({mac})"))
-                    .size(11)
+                    .size(10)
                     .color(COLOR_MUTED),
             );
         }
 
-        if let Some(err) = &s.probe_error {
-            footer_items = footer_items.push(text(format!("エラー: {err}")).size(11).color(COLOR_ERR));
+        if let Some(err) = &self.hid_error {
+            footer_items = footer_items.push(text(format!("HID: {err}")).size(10).color(COLOR_ERR));
         }
-
+        if let Some(err) = &s.probe_error {
+            footer_items = footer_items.push(text(format!("PnP: {err}")).size(10).color(COLOR_ERR));
+        }
         if let Some(err) = &self.tray_error {
             footer_items =
-                footer_items.push(text(format!("トレイエラー: {err}")).size(11).color(COLOR_ERR));
+                footer_items.push(text(format!("トレイ: {err}")).size(10).color(COLOR_ERR));
         }
 
         container(
             column![
                 header,
                 row![usb_card, ble_card].spacing(10),
-                battery_row,
+                row![battery_left_card, battery_right_card].spacing(10),
+                layer_card,
+                switcher_card,
                 card(footer_items),
             ]
-            .spacing(12),
+            .spacing(10),
         )
-        .padding(16)
+        .padding(14)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
     }
+}
+
+fn mode_button<'a>(
+    label: &'a str,
+    active: bool,
+    enabled: bool,
+    msg: Message,
+) -> Element<'a, Message> {
+    let mut b = button(text(label).size(11)).padding([4, 9]);
+    if enabled {
+        b = b.on_press(msg);
+    }
+    if active {
+        b = b.style(|_theme: &Theme, _status| button::Style {
+            background: Some(Background::Color(COLOR_BLUE)),
+            text_color: Color::from_rgb(0.08, 0.10, 0.14),
+            border: Border::default().rounded(6),
+            ..Default::default()
+        });
+    }
+    b.into()
+}
+
+fn battery_card<'a>(
+    title: &'a str,
+    percent: Option<u8>,
+    line1: String,
+    line2: String,
+) -> Element<'a, Message> {
+    let pct_value = percent.unwrap_or(0) as f32;
+    let bat_label = percent
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "--%".to_string());
+    let bat_color = match percent {
+        Some(p) if p >= 50 => COLOR_OK,
+        Some(p) if p >= 20 => COLOR_WARN,
+        Some(_) => COLOR_ERR,
+        None => COLOR_MUTED,
+    };
+
+    let bar = progress_bar(0.0..=100.0, pct_value)
+        .girth(9)
+        .style(move |_theme: &Theme| progress_bar::Style {
+            background: Background::Color(COLOR_PILL_OFF),
+            bar: Background::Color(bat_color),
+            border: Border::default().rounded(5),
+        });
+
+    card(
+        column![
+            row![
+                text(title).size(11).color(COLOR_MUTED),
+                space::horizontal(),
+                text(bat_label).size(22).color(bat_color),
+            ]
+            .align_y(Alignment::Center),
+            bar,
+            text(line1).size(10).color(COLOR_MUTED),
+            text(line2).size(10).color(COLOR_MUTED),
+        ]
+        .spacing(5),
+    )
 }
 
 fn status_card<'a>(
@@ -356,17 +704,17 @@ fn status_card<'a>(
 ) -> Element<'a, Message> {
     card(
         column![
-            text(title).size(12).color(COLOR_MUTED),
-            text(value).size(18).color(accent),
-            text(subtitle).size(11).color(COLOR_MUTED),
+            text(title).size(11).color(COLOR_MUTED),
+            text(value).size(16).color(accent),
+            text(subtitle).size(10).color(COLOR_MUTED),
         ]
-        .spacing(3),
+        .spacing(2),
     )
 }
 
 fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
-        .padding(12)
+        .padding(10)
         .width(Length::Fill)
         .style(|_theme: &Theme| container::Style {
             background: Some(Background::Color(COLOR_CARD_BG)),

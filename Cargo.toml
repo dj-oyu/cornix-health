@@ -5,6 +5,7 @@ edition = "2024"
 description = "Lightweight Windows desktop health monitor for the Cornix split keyboard"
 
 [dependencies]
+hidapi = "2"
 iced = { version = "0.14", features = ["smol"] }
 tray-icon = { version = "0.28", default-features = false }
 windows-sys = { version = "0.101", features = [

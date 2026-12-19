@@ -1,6 +1,7 @@
 //! System tray icon & context menu wrapper built on `tray-icon`.
 
 use crate::cornix::CornixStatus;
+use crate::hid::TelemetrySnapshot;
 use crate::icon;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -30,7 +31,7 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn new(status: &CornixStatus) -> Result<Self, String> {
+    pub fn new(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> Result<Self, String> {
         let menu = Menu::new();
         let item_toggle = MenuItem::new("表示 / 隠す", true, None);
         let item_refresh = MenuItem::new("今すぐ更新", true, None);
@@ -46,9 +47,9 @@ impl TrayController {
             .map_err(|e| e.to_string())?;
         menu.append(&item_quit).map_err(|e| e.to_string())?;
 
-        let tone = pick_tone(status);
+        let tone = pick_tone(status, telemetry);
         let icon = build_icon(tone)?;
-        let tooltip = build_tooltip(status);
+        let tooltip = build_tooltip(status, telemetry);
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -68,8 +69,8 @@ impl TrayController {
         })
     }
 
-    pub fn update(&mut self, status: &CornixStatus) {
-        let tone = pick_tone(status);
+    pub fn update(&mut self, status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) {
+        let tone = pick_tone(status, telemetry);
         if tone != self.last_tone {
             if let Ok(icon) = build_icon(tone) {
                 let _ = self.tray.set_icon(Some(icon));
@@ -77,7 +78,7 @@ impl TrayController {
             }
         }
 
-        let tooltip = build_tooltip(status);
+        let tooltip = build_tooltip(status, telemetry);
         if tooltip != self.last_tooltip {
             let _ = self.tray.set_tooltip(Some(&tooltip));
             self.last_tooltip = tooltip;
@@ -112,23 +113,54 @@ impl TrayController {
     }
 }
 
-fn pick_tone(status: &CornixStatus) -> IconTone {
-    if !status.usb_connected && !status.ble_connected {
+fn pick_tone(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> IconTone {
+    if !status.usb_connected && !status.ble_connected && telemetry.is_none() {
         return IconTone::Disconnected;
     }
-    if let Some(pct) = status.battery_percent {
-        if pct < 20 {
-            return IconTone::LowBattery;
+
+    let low = match telemetry {
+        Some(t) => {
+            t.left_bat_pct.map(|p| p < 20).unwrap_or(false)
+                || t.right_bat_pct.map(|p| p < 20).unwrap_or(false)
         }
+        None => status.battery_percent.map(|p| p < 20).unwrap_or(false),
+    };
+    if low {
+        return IconTone::LowBattery;
     }
-    if status.ble_connected {
+
+    if let Some(t) = telemetry {
+        if t.conn_mode == 1 && t.ble_host_connected {
+            IconTone::BleLive
+        } else {
+            IconTone::UsbOnly
+        }
+    } else if status.ble_connected {
         IconTone::BleLive
     } else {
         IconTone::UsbOnly
     }
 }
 
-fn build_tooltip(status: &CornixStatus) -> String {
+fn build_tooltip(status: &CornixStatus, telemetry: Option<&TelemetrySnapshot>) -> String {
+    if let Some(t) = telemetry {
+        let l = t
+            .left_bat_pct
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "--%".to_string());
+        let r = t
+            .right_bat_pct
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "--%".to_string());
+        let mode = if t.conn_mode == 0 {
+            "USB".to_string()
+        } else {
+            format!("BT{}", t.active_ble_profile)
+        };
+        let layer = crate::layer_label(t.active_layer);
+        return format!("Cornix Health\nL: {l} / R: {r}\n{layer} | {mode}");
+    }
+
     let usb = if status.usb_connected { "接続中" } else { "切断" };
     let ble = if status.ble_connected {
         "接続中"

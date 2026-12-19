@@ -1,0 +1,231 @@
+//! Lightweight telemetry state & command handler for cornix-health.
+
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
+
+use embassy_sync::signal::Signal;
+use embassy_time::Instant;
+
+use crate::RawMutex;
+
+pub const HEALTH_MAGIC: u8 = 0xF0;
+pub const HEALTH_PROTOCOL_VERSION: u8 = 1;
+
+pub const CMD_GET_HEALTH: u8 = 0x01;
+pub const CMD_SET_BLE_PROFILE: u8 = 0x02;
+pub const CMD_SET_CONNECTION_TYPE: u8 = 0x03;
+pub const CMD_PUSH_EVENT: u8 = 0x10;
+
+static CENTRAL_BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
+static CENTRAL_BATTERY_MV: AtomicU16 = AtomicU16::new(0);
+static PERIPHERAL_BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
+static PERIPHERAL_BATTERY_MV: AtomicU16 = AtomicU16::new(0);
+static PERIPHERAL_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+static ACTIVE_LAYER: AtomicU8 = AtomicU8::new(0);
+static DEFAULT_LAYER: AtomicU8 = AtomicU8::new(0);
+static LAYER_MASK: AtomicU16 = AtomicU16::new(0);
+
+static BLE_HOST_CONNECTED: AtomicBool = AtomicBool::new(false);
+static USB_CONFIGURED: AtomicBool = AtomicBool::new(false);
+
+static ADC_DIVIDER_MEASURED: AtomicU32 = AtomicU32::new(2000);
+static ADC_DIVIDER_TOTAL: AtomicU32 = AtomicU32::new(2806);
+
+pub(crate) static TELEMETRY_CHANGED: Signal<RawMutex, ()> = Signal::new();
+
+pub(crate) fn notify_changed() {
+    TELEMETRY_CHANGED.signal(());
+}
+
+pub(crate) fn set_adc_divider(measured: u32, total: u32) {
+    if measured > 0 && total > 0 {
+        ADC_DIVIDER_MEASURED.store(measured, Ordering::Relaxed);
+        ADC_DIVIDER_TOTAL.store(total, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn battery_percent_and_mv(val: u16) -> (u8, u16) {
+    let v = val as i32;
+    let mut measured = ADC_DIVIDER_MEASURED.load(Ordering::Relaxed) as i32;
+    let mut total = ADC_DIVIDER_TOTAL.load(Ordering::Relaxed) as i32;
+    if measured <= 0 || total <= 0 {
+        measured = 1;
+        total = 1;
+    }
+    if 500 < v && v < 1000 {
+        // VDDH/5 internal measurement range
+        measured = 1;
+        total = 5;
+    }
+    let mv = ((v as i64) * 3600 * (total as i64) / (4096 * (measured as i64))).clamp(0, u16::MAX as i64) as u16;
+    let pct = if v > 4755_i32 * measured / total {
+        100_u8
+    } else if v < 4055_i32 * measured / total {
+        0_u8
+    } else {
+        ((v * total / measured - 4055) / 7) as u8
+    };
+    (pct, mv)
+}
+
+pub(crate) fn update_central_battery(adc_val: u16) {
+    let (pct, mv) = battery_percent_and_mv(adc_val);
+    let old_pct = CENTRAL_BATTERY_PCT.swap(pct, Ordering::Release);
+    let old_mv = CENTRAL_BATTERY_MV.swap(mv, Ordering::Release);
+    if old_pct != pct || old_mv.abs_diff(mv) >= 15 {
+        notify_changed();
+    }
+}
+
+pub(crate) fn update_peripheral_battery(peri_id: usize, adc_val: u16) {
+    if peri_id != 0 {
+        return;
+    }
+    let (pct, mv) = battery_percent_and_mv(adc_val);
+    let old_pct = PERIPHERAL_BATTERY_PCT.swap(pct, Ordering::Release);
+    let old_mv = PERIPHERAL_BATTERY_MV.swap(mv, Ordering::Release);
+    if old_pct != pct || old_mv.abs_diff(mv) >= 15 {
+        notify_changed();
+    }
+}
+
+pub(crate) fn set_peripheral_connected(peri_id: usize, connected: bool) {
+    if peri_id != 0 {
+        return;
+    }
+    let old = PERIPHERAL_CONNECTED.swap(connected, Ordering::Release);
+    if old != connected {
+        notify_changed();
+    }
+}
+
+pub(crate) fn update_layer(active: u8, default: u8, mask: u16) {
+    let o1 = ACTIVE_LAYER.swap(active, Ordering::Release);
+    let o2 = DEFAULT_LAYER.swap(default, Ordering::Release);
+    let o3 = LAYER_MASK.swap(mask, Ordering::Release);
+    if o1 != active || o2 != default || o3 != mask {
+        notify_changed();
+    }
+}
+
+pub(crate) fn set_ble_host_connected(connected: bool) {
+    let old = BLE_HOST_CONNECTED.swap(connected, Ordering::Release);
+    if old != connected {
+        notify_changed();
+    }
+}
+
+pub(crate) fn set_usb_configured(configured: bool) {
+    let old = USB_CONFIGURED.swap(configured, Ordering::Release);
+    if old != configured {
+        notify_changed();
+    }
+}
+
+pub(crate) fn is_usb_configured() -> bool {
+    USB_CONFIGURED.load(Ordering::Acquire)
+}
+
+pub(crate) fn build_packet(cmd: u8, status: u8) -> [u8; 32] {
+    let mut pkt = [0u8; 32];
+    pkt[0] = HEALTH_MAGIC;
+    pkt[1] = cmd;
+    pkt[2] = HEALTH_PROTOCOL_VERSION;
+    pkt[3] = ACTIVE_LAYER.load(Ordering::Acquire);
+    pkt[4] = DEFAULT_LAYER.load(Ordering::Acquire);
+    let mask = LAYER_MASK.load(Ordering::Acquire).to_le_bytes();
+    pkt[5] = mask[0];
+    pkt[6] = mask[1];
+
+    pkt[7] = CENTRAL_BATTERY_PCT.load(Ordering::Acquire);
+    let l_mv = CENTRAL_BATTERY_MV.load(Ordering::Acquire).to_le_bytes();
+    pkt[8] = l_mv[0];
+    pkt[9] = l_mv[1];
+
+    pkt[10] = PERIPHERAL_BATTERY_PCT.load(Ordering::Acquire);
+    let r_mv = PERIPHERAL_BATTERY_MV.load(Ordering::Acquire).to_le_bytes();
+    pkt[11] = r_mv[0];
+    pkt[12] = r_mv[1];
+
+    pkt[13] = crate::state::get_connection_type() as u8;
+    #[cfg(feature = "_ble")]
+    {
+        pkt[14] = crate::ble::ACTIVE_PROFILE.load(Ordering::Acquire);
+        pkt[15] = crate::NUM_BLE_PROFILE as u8;
+    }
+
+    let mut flags = 0u8;
+    if PERIPHERAL_CONNECTED.load(Ordering::Acquire) {
+        flags |= 0x01;
+    }
+    if BLE_HOST_CONNECTED.load(Ordering::Acquire) {
+        flags |= 0x02;
+    }
+    if USB_CONFIGURED.load(Ordering::Acquire) {
+        flags |= 0x04;
+    }
+    pkt[16] = flags;
+    pkt[17] = status;
+
+    let uptime = Instant::now().as_secs() as u32;
+    pkt[18..22].copy_from_slice(&uptime.to_le_bytes());
+
+    pkt
+}
+
+pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
+    if req.len() < 2 || req[0] != HEALTH_MAGIC {
+        return build_packet(req.get(1).copied().unwrap_or(0), 1);
+    }
+    let cmd = req[1];
+    let status = match cmd {
+        CMD_GET_HEALTH => 0,
+        CMD_SET_BLE_PROFILE => {
+            #[cfg(feature = "_ble")]
+            {
+                let profile = req.get(2).copied().unwrap_or(0xFF);
+                let switch_to_ble = req.get(3).copied().unwrap_or(0) != 0;
+                if (profile as usize) < crate::NUM_BLE_PROFILE {
+                    let action = if switch_to_ble {
+                        crate::ble::profile::BleProfileAction::SwitchProfileToBle(profile)
+                    } else {
+                        crate::ble::profile::BleProfileAction::SwitchProfile(profile)
+                    };
+                    if crate::channel::BLE_PROFILE_CHANNEL.try_send(action).is_ok() {
+                        0
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                }
+            }
+            #[cfg(not(feature = "_ble"))]
+            {
+                1
+            }
+        }
+        CMD_SET_CONNECTION_TYPE => {
+            #[cfg(feature = "_ble")]
+            {
+                let mode = req.get(2).copied().unwrap_or(2);
+                if mode <= 2 {
+                    let action = crate::ble::profile::BleProfileAction::SetConnectionType(mode);
+                    if crate::channel::BLE_PROFILE_CHANNEL.try_send(action).is_ok() {
+                        0
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                }
+            }
+            #[cfg(not(feature = "_ble"))]
+            {
+                1
+            }
+        }
+        _ => 1,
+    };
+    build_packet(cmd, status)
+}
