@@ -18,7 +18,7 @@
     { "name": "CLR_PEER", "title": "Forget the current bonded split peer(central or peripheral)", "shortName": "Clear\nPeer" }
   ],
   "layouts": {
-    "labels": [["Firmware Version", "health-0.2"]],
+    "labels": [["Firmware Version", "health-0.3"]],
     "keymap": [
       [{ "x": 3 }, "0,3", { "x": 6.5 }, "4,3"],
       [{ "y": -0.75, "x": 2 }, "0,2", { "x": 1 }, "0,4"],

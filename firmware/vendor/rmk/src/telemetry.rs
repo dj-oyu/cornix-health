@@ -2,10 +2,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
+use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use embassy_time::Instant;
+use embassy_time::{Duration, Instant};
 
 use crate::RawMutex;
+use crate::event::KeyboardEvent;
 
 pub const HEALTH_MAGIC: u8 = 0xF0;
 pub const HEALTH_PROTOCOL_VERSION: u8 = 1;
@@ -13,7 +15,42 @@ pub const HEALTH_PROTOCOL_VERSION: u8 = 1;
 pub const CMD_GET_HEALTH: u8 = 0x01;
 pub const CMD_SET_BLE_PROFILE: u8 = 0x02;
 pub const CMD_SET_CONNECTION_TYPE: u8 = 0x03;
+pub const CMD_SET_CENTRAL_DELAY: u8 = 0x04;
 pub const CMD_PUSH_EVENT: u8 = 0x10;
+
+pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
+const DEFAULT_CENTRAL_DELAY_MS: u8 = 5;
+
+static IS_CENTRAL: AtomicBool = AtomicBool::new(false);
+static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
+pub static LEFT_DELAY_CHANNEL: Channel<RawMutex, (Instant, KeyboardEvent), 16> = Channel::new();
+
+pub fn mark_central() {
+    IS_CENTRAL.store(true, Ordering::Release);
+}
+
+pub fn get_central_delay_ms() -> u8 {
+    CENTRAL_DELAY_MS.load(Ordering::Acquire)
+}
+
+pub fn set_central_delay_ms(ms: u8) {
+    let clamped = ms.min(MAX_CENTRAL_DELAY_MS);
+    let old = CENTRAL_DELAY_MS.swap(clamped, Ordering::Release);
+    if old != clamped {
+        notify_changed();
+    }
+}
+
+/// Route a local key event through the central de-skew FIFO when running on the central half.
+pub async fn send_local_key_event(event: KeyboardEvent) {
+    if IS_CENTRAL.load(Ordering::Acquire) {
+        let delay = get_central_delay_ms();
+        let due = Instant::now() + Duration::from_millis(delay as u64);
+        LEFT_DELAY_CHANNEL.send((due, event)).await;
+    } else {
+        crate::channel::KEY_EVENT_CHANNEL.send(event).await;
+    }
+}
 
 static CENTRAL_BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
 static CENTRAL_BATTERY_MV: AtomicU16 = AtomicU16::new(0);
@@ -169,6 +206,7 @@ pub(crate) fn build_packet(cmd: u8, status: u8) -> [u8; 32] {
 
     let uptime = Instant::now().as_secs() as u32;
     pkt[18..22].copy_from_slice(&uptime.to_le_bytes());
+    pkt[22] = CENTRAL_DELAY_MS.load(Ordering::Acquire);
 
     pkt
 }
@@ -222,6 +260,18 @@ pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
             }
             #[cfg(not(feature = "_ble"))]
             {
+                1
+            }
+        }
+        CMD_SET_CENTRAL_DELAY => {
+            if let Some(&ms) = req.get(2) {
+                if ms <= MAX_CENTRAL_DELAY_MS {
+                    set_central_delay_ms(ms);
+                    0
+                } else {
+                    1
+                }
+            } else {
                 1
             }
         }

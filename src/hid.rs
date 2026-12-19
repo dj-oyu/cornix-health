@@ -23,6 +23,7 @@ pub const HEALTH_MAGIC: u8 = 0xF0;
 pub const CMD_GET_HEALTH: u8 = 0x01;
 pub const CMD_SET_BLE_PROFILE: u8 = 0x02;
 pub const CMD_SET_CONNECTION_TYPE: u8 = 0x03;
+pub const CMD_SET_CENTRAL_DELAY: u8 = 0x04;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
@@ -43,6 +44,7 @@ pub struct TelemetrySnapshot {
     pub usb_configured: bool,
     pub last_status: u8,
     pub uptime_secs: u32,
+    pub central_delay_ms: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +61,8 @@ pub enum HidCommand {
     SetBleProfile { profile: u8, switch_to_ble: bool },
     /// 0 = USB, 1 = BLE, 2 = Toggle
     SetConnectionType(u8),
+    /// Left-half (central) de-skew delay in ms (0..=20)
+    SetCentralDelayMs(u8),
 }
 
 pub struct HidClient {
@@ -244,6 +248,9 @@ fn send_cmd(dev: &HidDevice, cmd: HidCommand) -> Result<(), hidapi::HidError> {
         HidCommand::SetConnectionType(mode) => {
             write_packet(dev, &[HEALTH_MAGIC, CMD_SET_CONNECTION_TYPE, mode])
         }
+        HidCommand::SetCentralDelayMs(ms) => {
+            write_packet(dev, &[HEALTH_MAGIC, CMD_SET_CENTRAL_DELAY, ms.min(20)])
+        }
     }
 }
 
@@ -293,5 +300,6 @@ fn parse_packet(raw: &[u8]) -> Option<TelemetrySnapshot> {
         usb_configured: (flags & 0x04) != 0,
         last_status: data[17],
         uptime_secs,
+        central_delay_ms: data.get(22).copied().unwrap_or(0),
     })
 }

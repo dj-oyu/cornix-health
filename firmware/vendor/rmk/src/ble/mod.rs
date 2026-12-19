@@ -128,6 +128,7 @@ pub(crate) async fn run_ble<
     {
         rmk_config.device_config.serial_number = crate::hid::get_serial_number();
     }
+    crate::telemetry::mark_central();
 
     // Initialize usb device and usb hid reader/writer
     #[cfg(not(feature = "_no_usb"))]
@@ -268,16 +269,30 @@ pub(crate) async fn run_ble<
         join(rx_task, tx_task).await;
     };
 
+    let left_delay_task = async {
+        loop {
+            let (due, ev) = crate::telemetry::LEFT_DELAY_CHANNEL.receive().await;
+            let now = embassy_time::Instant::now();
+            if due > now {
+                embassy_time::Timer::at(due).await;
+            }
+            crate::channel::KEY_EVENT_CHANNEL.send(ev).await;
+        }
+    };
+
     #[cfg(all(not(feature = "usb_log"), not(feature = "_no_usb"), not(feature = "host")))]
-    let background_task = join(ble_task(runner), usb_task);
+    let background_task = join(ble_task(runner), join(usb_task, left_delay_task));
     #[cfg(all(not(feature = "usb_log"), not(feature = "_no_usb"), feature = "host"))]
-    let background_task = join(ble_task(runner), join(usb_task, health_task));
+    let background_task = join(ble_task(runner), join(usb_task, join(health_task, left_delay_task)));
     #[cfg(all(feature = "usb_log", not(feature = "_no_usb"), not(feature = "host")))]
     let background_task = join(
         ble_task(runner),
-        select(
-            usb_task,
-            embassy_usb_logger::with_class!(1024, log::LevelFilter::Debug, usb_logger),
+        join(
+            select(
+                usb_task,
+                embassy_usb_logger::with_class!(1024, log::LevelFilter::Debug, usb_logger),
+            ),
+            left_delay_task,
         ),
     );
     #[cfg(all(feature = "usb_log", not(feature = "_no_usb"), feature = "host"))]
@@ -288,11 +303,11 @@ pub(crate) async fn run_ble<
                 usb_task,
                 embassy_usb_logger::with_class!(1024, log::LevelFilter::Debug, usb_logger),
             ),
-            health_task,
+            join(health_task, left_delay_task),
         ),
     );
     #[cfg(feature = "_no_usb")]
-    let background_task = ble_task(runner);
+    let background_task = join(ble_task(runner), left_delay_task);
 
     // Main loop
     join(background_task, async {

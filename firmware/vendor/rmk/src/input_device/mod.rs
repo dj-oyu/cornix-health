@@ -133,7 +133,7 @@ macro_rules! run_devices {
                                 // For KeyboardEvent, send it to KEY_EVENT_CHANNEL
                                 match e {
                                     $crate::event::Event::Key(key_event) => {
-                                        $crate::channel::KEY_EVENT_CHANNEL.send(key_event).await;
+                                        $crate::telemetry::send_local_key_event(key_event).await;
                                     }
                                     _ => {
                                         // Drop the oldest event if the channel is full

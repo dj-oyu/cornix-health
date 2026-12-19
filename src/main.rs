@@ -101,7 +101,7 @@ fn main() -> iced::Result {
     .theme(Theme::TokyoNight)
     .default_font(Font::with_name("Yu Gothic UI"))
     .window(window::Settings {
-        size: Size::new(455.0, 580.0),
+        size: Size::new(455.0, 620.0),
         visible: start_visible,
         exit_on_close_request: false,
         icon: icon::window_icon(),
@@ -144,6 +144,7 @@ enum Message {
     CycleLayerColor(usize),
     ToggleLowBatteryNotify,
     TestNotify,
+    SetCentralDelay(u8),
     Quit,
 }
 
@@ -285,7 +286,7 @@ impl App {
                 self.editing_layers = !self.editing_layers;
                 let id = self.window_id;
                 if let Some(id) = id {
-                    let h = if self.editing_layers { 760.0 } else { 580.0 };
+                    let h = if self.editing_layers { 800.0 } else { 620.0 };
                     window::resize(id, Size::new(455.0, h))
                 } else {
                     Task::none()
@@ -310,6 +311,11 @@ impl App {
             Message::ToggleLowBatteryNotify => {
                 self.config.notify_low_battery = !self.config.notify_low_battery;
                 self.save_config("通知設定を保存しました");
+                Task::none()
+            }
+            Message::SetCentralDelay(ms) => {
+                self.hid_error = None;
+                self.hid_client.send(HidCommand::SetCentralDelayMs(ms));
                 Task::none()
             }
             Message::TestNotify => {
@@ -783,7 +789,19 @@ impl App {
             .padding([3, 8])
             .on_press(Message::TestNotify);
 
+        let cur_delay = t.map(|snap| snap.central_delay_ms);
+        let mut delay_btns = row![text("左手補正").size(11).color(COLOR_MUTED), space::horizontal()].spacing(4);
+        for ms in [0u8, 3, 5, 7, 10] {
+            delay_btns = delay_btns.push(mode_button(
+                format!("{ms}ms"),
+                cur_delay == Some(ms),
+                self.hid_connected,
+                Message::SetCentralDelay(ms),
+            ));
+        }
+
         let mut footer_items = column![
+            delay_btns.align_y(Alignment::Center),
             row![
                 text("バッテリー通知").size(11).color(COLOR_MUTED),
                 space::horizontal(),

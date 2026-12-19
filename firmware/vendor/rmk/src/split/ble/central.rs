@@ -293,7 +293,7 @@ fn defaul_central_conn_param() -> ConnectParams {
     ConnectParams {
         min_connection_interval: Duration::from_micros(7500),
         max_connection_interval: Duration::from_micros(7500),
-        max_latency: 30, // 225ms
+        max_latency: 0, // Active typing: never skip a 7.5ms BLE event
         supervision_timeout: Duration::from_secs(5),
         ..Default::default()
     }
