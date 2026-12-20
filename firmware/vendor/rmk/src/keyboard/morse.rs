@@ -27,6 +27,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
                     debug!("hold prediction {:?} -> {:?}", pattern, action);
                     self.process_key_action_normal(action, key.event).await;
                     if let Some(k) = self.held_buffer.find_pos_mut(key.event.pos) {
+                        crate::telemetry::set_morse_resolved_pattern(pattern.to_u16());
                         k.state = KeyState::ProcessedButReleaseNotReportedYet(action);
                     }
                 } else {

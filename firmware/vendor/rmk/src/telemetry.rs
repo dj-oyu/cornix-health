@@ -29,17 +29,31 @@ static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
 static MORSE_STATE: AtomicU8 = AtomicU8::new(0);
 static MORSE_INDEX: AtomicU8 = AtomicU8::new(0xFF);
 static MORSE_PATTERN: AtomicU16 = AtomicU16::new(1);
+static MORSE_RESOLVED_PATTERN: AtomicU16 = AtomicU16::new(1);
 static MORSE_REM_MS: AtomicU16 = AtomicU16::new(0);
 static MORSE_TOTAL_DIV2: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn set_morse_resolved_pattern(pattern: u16) {
+    MORSE_RESOLVED_PATTERN.store(pattern, Ordering::Release);
+}
 
 pub(crate) fn update_morse(state: u8, index: u8, pattern: u16, rem_ms: u16, total_ms: u16) {
     let total_div2 = (total_ms / 2).min(255) as u8;
     let o_s = MORSE_STATE.swap(state, Ordering::Release);
     let o_i = MORSE_INDEX.swap(index, Ordering::Release);
-    let o_p = MORSE_PATTERN.swap(pattern, Ordering::Release);
+    let effective_pattern = if state == 4 && pattern <= 1 {
+        let resolved = MORSE_RESOLVED_PATTERN.load(Ordering::Acquire);
+        if resolved > 1 { resolved } else { MORSE_PATTERN.load(Ordering::Acquire) }
+    } else {
+        if state == 0 {
+            MORSE_RESOLVED_PATTERN.store(1, Ordering::Release);
+        }
+        pattern
+    };
+    let o_p = MORSE_PATTERN.swap(effective_pattern, Ordering::Release);
     MORSE_REM_MS.store(rem_ms, Ordering::Release);
     MORSE_TOTAL_DIV2.store(total_div2, Ordering::Release);
-    if o_s != state || o_i != index || o_p != pattern {
+    if o_s != state || o_i != index || o_p != effective_pattern {
         notify_changed();
     }
 }

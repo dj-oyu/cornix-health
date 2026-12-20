@@ -498,6 +498,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
                                 let action =
                                     Self::action_from_pattern(self.keymap.borrow().behavior, &held_key.action, pattern);
                                 self.process_key_action_normal(action, held_key.event).await;
+                                crate::telemetry::set_morse_resolved_pattern(pattern.to_u16());
                                 held_key.state = KeyState::ProcessedButReleaseNotReportedYet(action);
                                 // Push back after triggered tap
                                 self.held_buffer.push_without_sort(held_key);
@@ -539,6 +540,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
                                     let action =
                                         Self::action_from_pattern(self.keymap.borrow().behavior, &action, pattern);
                                     self.process_key_action_normal(action, held_key.event).await;
+                                    crate::telemetry::set_morse_resolved_pattern(pattern.to_u16());
                                     held_key.state = KeyState::ProcessedButReleaseNotReportedYet(action);
                                     // Push back after triggered hold
                                     self.held_buffer.push_without_sort(held_key);
@@ -597,6 +599,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
                                     if let Some(action) = final_action {
                                         debug!("tap prediction {:?} -> {:?}", pattern, action);
                                         self.process_key_action_normal(action, held_key.event).await;
+                                        crate::telemetry::set_morse_resolved_pattern(pattern.to_u16());
                                         held_key.state = KeyState::ProcessedButReleaseNotReportedYet(action);
                                     }
                                 }
