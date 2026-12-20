@@ -235,76 +235,104 @@ fn side_colors(pct: Option<u8>, is_left: bool) -> (Color, Color) {
     }
 }
 
-/// Deterministic zero-allocation micro-bubbles rising inside a filled battery bar.
-fn draw_bubbles(
+/// Manga screentone / gravure halftone dot grid where "bubbles" are purely emergent motion:
+/// No separate bubble shapes are drawn — invisible buoyant pockets rise through the ink,
+/// subtly parting, swelling, and relaxing the halftone dots as they pass.
+fn draw_living_halftone(
     frame: &mut Frame,
     x_start: f32,
     width: f32,
     height: f32,
+    is_left: bool,
     t: f32,
     seed: f32,
     pct: u8,
-    edge_color: Color,
 ) {
-    if width < 8.0 {
+    if width < 6.0 {
         return;
     }
 
-    // Slightly livelier fizz when battery is low (<20%)
+    const STEP: f32 = 6.5;
     let speed_boost = if pct < 20 { 1.45 } else { 1.0 };
 
-    // (x_frac, speed, phase, radius, sway_amp)
-    const BUBBLES: [(f32, f32, f32, f32, f32); 7] = [
-        (0.14, 0.22, 0.08, 2.2, 2.6),
-        (0.30, 0.16, 0.42, 3.0, 2.0),
-        (0.47, 0.27, 0.71, 1.6, 3.1),
-        (0.62, 0.19, 0.23, 2.5, 2.4),
-        (0.75, 0.31, 0.85, 1.4, 2.2),
-        (0.86, 0.15, 0.56, 2.8, 1.8),
-        (0.38, 0.24, 0.94, 1.8, 2.9),
+    // 3 invisible rising buoyant pockets: (x_frac, speed, phase, influence_radius, sway_amp)
+    const POCKETS: [(f32, f32, f32, f32, f32); 3] = [
+        (0.28, 0.20, 0.12, 16.0, 5.0),
+        (0.62, 0.15, 0.54, 19.0, 4.0),
+        (0.44, 0.25, 0.83, 13.0, 6.0),
     ];
 
-    for (i, &(x_frac, speed, phase, r, sway)) in BUBBLES.iter().enumerate() {
-        let fi = i as f32;
-        let progress = (t * speed * speed_boost + phase + seed * 0.17).fract();
-        let y = (height - 4.0) - progress * (height - 6.0);
-        let base_x = x_start + x_frac * width;
-        let dx = (t * (1.2 + fi * 0.18) + phase * 6.283 + seed).sin() * sway;
-        let x = (base_x + dx).clamp(x_start + r + 1.0, x_start + width - r - 3.0);
-
-        // Soft fade in at bottom and fade out near top
-        let alpha_env = (progress * 5.0).min(1.0) * ((1.0 - progress) * 3.0).min(1.0);
-        if alpha_env <= 0.03 {
-            continue;
-        }
-
-        let body = Path::circle(Point::new(x, y), r);
-        frame.fill(
-            &body,
-            Color::from_rgba(edge_color.r, edge_color.g, edge_color.b, 0.20 * alpha_env),
-        );
-        frame.stroke(
-            &body,
-            canvas::Stroke::default()
-                .with_color(Color::from_rgba(0.92, 0.99, 1.0, 0.34 * alpha_env))
-                .with_width(0.8),
-        );
-        // Tiny specular highlight dot
-        let speck = Path::circle(Point::new(x - r * 0.32, y - r * 0.32), (r * 0.28).max(0.6));
-        frame.fill(&speck, Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha_env));
+    let mut pockets = [(0.0_f32, 0.0_f32, 1.0_f32); 3];
+    for (k, &(x_frac, speed, phase, rad, sway)) in POCKETS.iter().enumerate() {
+        let progress = (t * speed * speed_boost + phase + seed * 0.19).fract();
+        let py = (height + rad * 0.6) - progress * (height + rad * 1.4);
+        let px = x_frac * width + (t * (1.1 + k as f32 * 0.27) + phase * 6.283 + seed).sin() * sway;
+        pockets[k] = (px, py, rad);
     }
 
-    // Subtle drifting shimmer band along the liquid leading edge
-    let pulse = 0.5 + 0.5 * (t * 1.6 + seed).sin();
-    let shimmer_y = (height - 10.0) * (1.0 - ((t * 0.18 + seed * 0.3).fract()));
-    let shimmer = Path::circle(
-        Point::new(x_start + width * 0.5, shimmer_y + 5.0),
-        10.0 + pulse * 4.0,
-    );
-    frame.fill(
-        &shimmer,
-        Color::from_rgba(edge_color.r, edge_color.g, edge_color.b, 0.06),
-    );
+    let rows = (height / STEP) as i32 + 1;
+    let cols = (width / STEP) as i32 + 2;
+
+    for row in 0..rows {
+        let base_y = row as f32 * STEP + STEP * 0.5;
+        if base_y < 0.0 || base_y > height {
+            continue;
+        }
+        // Stagger odd rows by half-step for a classic 45-degree print screentone feel
+        let x_offset = if row % 2 == 1 { STEP * 0.5 } else { 0.0 };
+        for col in 0..cols {
+            let base_lx = col as f32 * STEP + x_offset;
+            if base_lx < 0.5 || base_lx > width - 0.5 {
+                continue;
+            }
+
+            // Classic Ben-Day / manga screentone gradient:
+            // tapers delicately toward the top-outer edge, grows bolder toward bottom-inner edge
+            let edge_t = if is_left {
+                base_lx / width
+            } else {
+                1.0 - (base_lx / width)
+            };
+            let y_t = (base_y / height).clamp(0.0, 1.0);
+            let grad = (0.35 + 0.65 * edge_t.powf(1.15)) * (0.52 + 0.48 * y_t);
+            let base_r = 0.52 + grad * 2.08;
+            let base_alpha = 0.15 + grad * 0.19;
+
+            // Accumulate buoyant pocket displacement & ring-wave swell on this dot
+            let mut dx = 0.0_f32;
+            let mut dy = 0.0_f32;
+            let mut r_scale = 1.0_f32;
+            let mut alpha_shift = 0.0_f32;
+
+            for &(px, py, rad) in &pockets {
+                let vx = base_lx - px;
+                let vy = base_y - py;
+                let d2 = vx * vx + vy * vy;
+                let r2 = rad * rad;
+                if d2 < r2 && d2 > 0.001 {
+                    let d = d2.sqrt();
+                    let norm = d / rad; // 0 at pocket center -> 1 at edge
+                    let falloff = (1.0 - norm) * (1.0 - norm);
+                    // Dots part gently outward around the rising pocket, creating a negative void
+                    let push = falloff * 3.0;
+                    dx += (vx / d) * push;
+                    dy += (vy / d) * push * 0.75;
+                    // Inside center shrinks softly; outer rim swells subtly (bubble-wall tension)
+                    let ring = (norm * std::f32::consts::PI).sin();
+                    r_scale += ring * 0.42 - falloff * 0.58;
+                    alpha_shift += ring * 0.11 - falloff * 0.12;
+                }
+            }
+
+            let lx = (base_lx + dx).clamp(0.5, width - 0.5);
+            let y = (base_y + dy).clamp(0.5, height - 0.5);
+            let r = (base_r * r_scale).max(0.28);
+            let alpha = (base_alpha + alpha_shift).clamp(0.05, 0.44);
+
+            let dot = Path::circle(Point::new(x_start + lx, y), r);
+            frame.fill(&dot, Color::from_rgba(0.0, 0.0, 0.0, alpha));
+        }
+    }
 }
 
 /// 7-segment bitmask: bit0=A(top), bit1=B(tr), bit2=C(br), bit3=D(bot), bit4=E(bl), bit5=F(tl), bit6=G(mid)
@@ -361,15 +389,15 @@ fn draw_8seg_digit(
     center: Point,
     height: f32,
     digit: Option<u8>,
-    halo_color: Color,
     dp_color: Option<Color>,
+    anim_time: f32,
 ) {
     let slant = 0.11_f32;
     let w = height * 0.54;
     let half_w = w * 0.5;
     let half_h = height * 0.5;
-    let thick = (height * 0.15).max(5.0);
-    let gap = 1.6_f32;
+    let thick = (height * 0.145).max(4.8);
+    let gap = 1.7_f32;
     let h_len = w - thick * 0.9 - gap;
     let v_len = half_h - thick * 0.5 - gap * 1.1;
 
@@ -389,59 +417,97 @@ fn draw_8seg_digit(
     };
 
     let segs = segs_at(0.0, 0.0);
-    let shadow_segs = segs_at(1.8, 2.0);
     let mask = segment_mask(digit);
 
-    // Subtle unlit ghost segments (floating straight on the liquid, zero box!)
-    let ghost = Color::from_rgba(0.0, 0.0, 0.0, 0.14);
+    // Subtle organic Nixie neon gas shimmer (~±4% breathing + tiny harmonic ripple)
+    let flicker = 0.96 + 0.04 * (anim_time * 3.1).sin() * (anim_time * 7.3 + 0.8).cos();
+
+    // Unlit cathodes: faint dark metallic wire silhouette (reads like stacked electrodes in glass)
+    let cathode_fill = Color::from_rgba(0.10, 0.06, 0.04, 0.16);
+    let cathode_wire = Color::from_rgba(0.0, 0.0, 0.0, 0.18);
     for (i, path) in segs.iter().enumerate() {
         if (mask & (1 << i)) == 0 {
-            frame.fill(path, ghost);
+            frame.fill(path, cathode_fill);
+            frame.stroke(
+                path,
+                canvas::Stroke::default()
+                    .with_color(cathode_wire)
+                    .with_width(0.8),
+            );
         }
     }
 
-    // Crisp drop shadow + dark outline so the white LED floats cleanly over bright Cyan/Emerald
-    for (i, spath) in shadow_segs.iter().enumerate() {
-        if (mask & (1 << i)) != 0 {
-            frame.fill(spath, Color::from_rgba(0.0, 0.0, 0.0, 0.42));
-        }
-    }
-    let halo = Color::from_rgba(halo_color.r, halo_color.g, halo_color.b, 0.55);
-    let core = Color::from_rgb(0.99, 1.0, 1.0);
+    // Broad warm ambient plasma cloud behind the active digit
+    let cloud = Path::circle(Point::new(ox, oy), height * 0.56);
+    frame.fill(
+        &cloud,
+        Color::from_rgba(1.00, 0.34, 0.04, 0.14 * flicker),
+    );
+
+    // Multi-pass Nixie discharge glow on lit segments:
+    // 1) Wide deep orange-red neon bloom
+    // 2) Saturated tangerine plasma aura
+    // 3) Crisp warm gold-amber rim
+    // 4) Incandescent cream-peach cathode core
+    let bloom_outer = Color::from_rgba(1.00, 0.25, 0.02, 0.22 * flicker);
+    let bloom_mid = Color::from_rgba(1.00, 0.44, 0.06, 0.42 * flicker);
+    let rim_gold = Color::from_rgba(1.00, 0.72, 0.22, 0.88 * flicker);
+    let core_cream = Color::from_rgb(1.00, 0.94, 0.80);
+
     for (i, path) in segs.iter().enumerate() {
         if (mask & (1 << i)) != 0 {
             frame.stroke(
                 path,
                 canvas::Stroke::default()
-                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))
-                    .with_width(3.6),
+                    .with_color(bloom_outer)
+                    .with_width(13.0),
             );
+        }
+    }
+    for (i, path) in segs.iter().enumerate() {
+        if (mask & (1 << i)) != 0 {
             frame.stroke(
                 path,
                 canvas::Stroke::default()
-                    .with_color(halo)
-                    .with_width(2.0),
+                    .with_color(bloom_mid)
+                    .with_width(7.0),
             );
-            frame.fill(path, core);
+        }
+    }
+    for (i, path) in segs.iter().enumerate() {
+        if (mask & (1 << i)) != 0 {
+            frame.stroke(
+                path,
+                canvas::Stroke::default()
+                    .with_color(rim_gold)
+                    .with_width(3.0),
+            );
+            frame.fill(path, core_cream);
         }
     }
 
-    // 8th segment: decimal status dot (blue = USB, green = BLE)
+    // 8th segment: glowing glass neon pilot dot (blue = USB, green = BLE)
     let dot_center = Point::new(ox + half_w + 11.5, oy + half_h - thick * 0.35);
     let dot_r = (thick * 0.52).max(3.2);
-    let dot_shadow = Path::circle(Point::new(dot_center.x + 1.2, dot_center.y + 1.4), dot_r);
     let dot_path = Path::circle(dot_center, dot_r);
     if let Some(dc) = dp_color {
-        frame.fill(&dot_shadow, Color::from_rgba(0.0, 0.0, 0.0, 0.40));
+        let dot_bloom = Path::circle(dot_center, dot_r * 2.1);
+        frame.fill(
+            &dot_bloom,
+            Color::from_rgba(dc.r, dc.g, dc.b, 0.26 * flicker),
+        );
         frame.stroke(
             &dot_path,
             canvas::Stroke::default()
-                .with_color(Color::from_rgba(dc.r, dc.g, dc.b, 0.55))
-                .with_width(3.2),
+                .with_color(Color::from_rgba(dc.r, dc.g, dc.b, 0.65 * flicker))
+                .with_width(3.6),
         );
         frame.fill(&dot_path, dc);
+        // Hot incandescent center specular
+        let hot = Path::circle(dot_center, dot_r * 0.45);
+        frame.fill(&hot, Color::from_rgba(1.0, 1.0, 0.96, 0.90));
     } else {
-        frame.fill(&dot_path, ghost);
+        frame.fill(&dot_path, cathode_fill);
     }
 }
 
@@ -465,84 +531,58 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
         // Deep obsidian empty track for razor-sharp contrast
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), Color::from_rgb(0.03, 0.04, 0.07));
 
-        // Left battery (Electric Cyan): 0% outer left -> 100% center
-        let (l_fill, l_edge) = side_colors(s.left_pct, true);
+        // Left battery (Electric Cyan): flat liquid fill + subtle tone wash + Ben-Day halftone
+        let (l_fill, _) = side_colors(s.left_pct, true);
         if let Some(p) = s.left_pct {
             let ratio = (p.min(100) as f32) / 100.0;
             let fw = mid * ratio;
             if fw > 0.5 {
                 frame.fill_rectangle(Point::ORIGIN, Size::new(fw, h), l_fill);
-                draw_bubbles(&mut frame, 0.0, fw, h, s.anim_time, 1.3, p, l_edge);
-                frame.fill_rectangle(Point::ORIGIN, Size::new(fw, 3.0), l_edge);
-                frame.fill_rectangle(Point::new(0.0, h - 3.0), Size::new(fw, 3.0), l_edge);
-                let edge_x = (fw - 2.5).max(0.0);
-                frame.fill_rectangle(Point::new(edge_x, 0.0), Size::new(2.5, h), l_edge);
+                frame.fill_rectangle(Point::new(0.0, h * 0.55), Size::new(fw, h * 0.45), Color::from_rgba(0.0, 0.0, 0.0, 0.10));
+                frame.fill_rectangle(Point::ORIGIN, Size::new(fw, h * 0.25), Color::from_rgba(1.0, 1.0, 1.0, 0.07));
+                draw_living_halftone(&mut frame, 0.0, fw, h, true, s.anim_time, 1.3, p);
             }
         }
 
-        // Right battery (Vivid Emerald): 0% outer right -> 100% center
-        let (r_fill, r_edge) = side_colors(s.right_pct, false);
+        // Right battery (Vivid Emerald): flat liquid fill + subtle tone wash + Ben-Day halftone
+        let (r_fill, _) = side_colors(s.right_pct, false);
         if let Some(p) = s.right_pct {
             let ratio = (p.min(100) as f32) / 100.0;
             let fw = mid * ratio;
             if fw > 0.5 {
                 let start_x = w - fw;
                 frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, h), r_fill);
-                draw_bubbles(&mut frame, start_x, fw, h, s.anim_time, 4.7, p, r_edge);
-                frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, 3.0), r_edge);
-                frame.fill_rectangle(Point::new(start_x, h - 3.0), Size::new(fw, 3.0), r_edge);
-                frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(2.5, h), r_edge);
+                frame.fill_rectangle(Point::new(start_x, h * 0.55), Size::new(fw, h * 0.45), Color::from_rgba(0.0, 0.0, 0.0, 0.10));
+                frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, h * 0.25), Color::from_rgba(1.0, 1.0, 1.0, 0.07));
+                draw_living_halftone(&mut frame, start_x, fw, h, false, s.anim_time, 4.7, p);
             }
         }
 
-        // Subtle 25/50/75% grid ticks along bottom edge
-        for frac in [0.25_f32, 0.5, 0.75] {
-            for tx in [mid * frac, w - mid * frac] {
-                let tick_h = if (frac - 0.5).abs() < 0.01 { 7.0 } else { 4.0 };
-                frame.fill_rectangle(
-                    Point::new(tx - 0.5, h - tick_h),
-                    Size::new(1.0, tick_h),
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.30),
-                );
-            }
-        }
-
-        // Crisp center 100% target seam
-        frame.fill_rectangle(
-            Point::new(mid - 0.75, 0.0),
-            Size::new(1.5, h),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.36),
-        );
-
-        // Floating 8-segment LED layer digit (no black bezel!)
+        // Floating 8-segment Nixie-glow layer digit (dot shows custom layer color!)
         if !s.hovered {
-            let dp_color = match s.conn_mode {
-                Some(0) => Some(Color::from_rgb(0.20, 0.85, 1.0)),  // USB = Cyan-blue
-                Some(1) => Some(Color::from_rgb(0.24, 1.00, 0.58)), // BLE = Emerald
-                _ => None,
-            };
+            let dp_color = s.active_layer.map(|_| s.layer_accent);
             draw_8seg_digit(
                 &mut frame,
                 Point::new(mid, h * 0.5),
                 46.0,
                 s.active_layer,
-                s.layer_accent,
                 dp_color,
+                s.anim_time,
             );
         }
 
-        // High-visibility 2px outer frame
+        // Barely-there 1px glass edge (brightens softly only on hover)
         let border_color = if s.hovered {
-            Color::from_rgb(0.95, 0.97, 1.0)
+            Color::from_rgba(1.0, 1.0, 1.0, 0.45)
         } else {
-            Color::from_rgba(s.layer_accent.r, s.layer_accent.g, s.layer_accent.b, 0.85)
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
         };
-        let rect = Path::rectangle(Point::new(1.0, 1.0), Size::new(w - 2.0, h - 2.0));
+        let rect = Path::rectangle(Point::new(0.5, 0.5), Size::new(w - 1.0, h - 1.0));
         frame.stroke(
             &rect,
             canvas::Stroke::default()
                 .with_color(border_color)
-                .with_width(2.0),
+                .with_width(1.0),
         );
 
         vec![frame.into_geometry()]
