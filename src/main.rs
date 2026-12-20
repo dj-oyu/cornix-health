@@ -169,7 +169,7 @@ enum Message {
 impl App {
     fn main_window_settings(editing_layers: bool) -> window::Settings {
         window::Settings {
-            size: Size::new(455.0, if editing_layers { 895.0 } else { 715.0 }),
+            size: Size::new(455.0, if editing_layers { 925.0 } else { 745.0 }),
             exit_on_close_request: false,
             icon: icon::window_icon(),
             ..Default::default()
@@ -404,7 +404,7 @@ impl App {
             Message::ToggleEditLayers => {
                 self.editing_layers = !self.editing_layers;
                 if let Some(id) = self.main_window {
-                    let h = if self.editing_layers { 895.0 } else { 715.0 };
+                    let h = if self.editing_layers { 925.0 } else { 745.0 };
                     window::resize(id, Size::new(455.0, h))
                 } else {
                     Task::none()
@@ -686,16 +686,19 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        // Connection row
-        let usb_color = if s.usb_connected { COLOR_OK } else { COLOR_MUTED };
+        // Connection row (active output card gets a crisp flat glow border)
+        let usb_is_output = t.map(|snap| snap.conn_mode == 0).unwrap_or(s.usb_connected && !s.ble_connected);
+        let ble_is_output = t.map(|snap| snap.conn_mode == 1).unwrap_or(s.ble_connected);
+
+        let usb_color = if s.usb_connected { COLOR_BLUE } else { COLOR_MUTED };
         let usb_text = if s.usb_connected { "接続中" } else { "未接続" };
         let usb_sub = match t {
-            Some(snap) if snap.conn_mode == 0 => "出力優先: USB",
+            Some(snap) if snap.conn_mode == 0 => "● 現在の出力先",
             Some(_) => "給電 / テレメトリ中",
             None if s.usb_connected => "VID_E118 / PID_0001",
             None => "ケーブル未検出",
         };
-        let usb_card = status_card("USB", usb_text, usb_sub, usb_color);
+        let usb_card = status_card_glow("USB", usb_text, usb_sub, usb_color, usb_is_output);
 
         let (ble_text, ble_sub, ble_color) = if let Some(snap) = t {
             let split_txt = if snap.split_connected {
@@ -704,20 +707,20 @@ impl App {
                 "L↔R 切断"
             };
             if snap.ble_host_connected {
-                ("BLE 接続中", split_txt, COLOR_OK)
+                ("BLE 接続中", if ble_is_output { "● 現在の出力先" } else { split_txt }, COLOR_OK)
             } else if snap.conn_mode == 1 {
-                ("アドバタイズ中", split_txt, COLOR_WARN)
+                ("アドバタイズ中", if ble_is_output { "● 現在の出力先 (BT)" } else { split_txt }, COLOR_WARN)
             } else {
-                ("待機中 (USB優先)", split_txt, COLOR_BLUE)
+                ("待機中 (USB優先)", split_txt, COLOR_MUTED)
             }
         } else if s.ble_connected {
-            ("接続中", "BLE リアルタイム可", COLOR_OK)
+            ("接続中", "● 現在の出力先", COLOR_OK)
         } else if s.ble_paired {
             ("切断", "USB 優先時は切断", COLOR_WARN)
         } else {
             ("未ペアリング", "BT 設定で接続可", COLOR_MUTED)
         };
-        let ble_card = status_card("BLE / Split", ble_text, ble_sub, ble_color);
+        let ble_card = status_card_glow("BLE / Split", ble_text, ble_sub, ble_color, ble_is_output);
 
         // Battery L / R cards
         let (l_pct, l_line1, l_line2) = if let Some(snap) = t {
@@ -991,16 +994,18 @@ impl App {
         let current_bt = t.map(|snap| snap.active_ble_profile);
         let can_switch = self.hid_connected || s.ble_connected;
 
-        let usb_mode_btn = mode_button(
+        let usb_mode_btn = mode_button_accent(
             "USB 優先",
             current_mode == Some(0),
             can_switch,
+            COLOR_BLUE,
             Message::SetOutputMode(0),
         );
-        let ble_mode_btn = mode_button(
+        let ble_mode_btn = mode_button_accent(
             "BLE 優先",
             current_mode == Some(1),
             can_switch,
+            COLOR_OK,
             Message::SetOutputMode(1),
         );
 
@@ -1018,9 +1023,11 @@ impl App {
 
         for i in 0..BT_SLOTS {
             let is_selected = current_bt == Some(i as u8);
-            let dot_color = if is_selected && current_mode == Some(1) {
+            let is_bt_active = is_selected && current_mode == Some(1);
+            let is_bt_saved = is_selected && current_mode == Some(0);
+            let dot_color = if is_bt_active {
                 COLOR_OK
-            } else if is_selected {
+            } else if is_bt_saved {
                 COLOR_BLUE
             } else {
                 COLOR_MUTED
@@ -1031,24 +1038,56 @@ impl App {
                 .size(12)
                 .padding([5, 8]);
 
-            let switch_label = if is_selected && current_mode == Some(1) {
+            let switch_label = if is_bt_active {
                 "選択中"
+            } else if is_bt_saved {
+                "BLEへ"
             } else {
                 "切替"
             };
-            let mut switch_btn = button(text(switch_label).size(11)).padding([5, 10]);
-            if can_switch {
-                switch_btn = switch_btn.on_press(Message::SwitchBtProfile(i as u8));
-            }
+            let switch_btn = mode_button_accent(
+                switch_label,
+                is_bt_active,
+                can_switch,
+                COLOR_OK,
+                Message::SwitchBtProfile(i as u8),
+            );
+
+            let row_bg = if is_bt_active {
+                Color::from_rgba(COLOR_OK.r, COLOR_OK.g, COLOR_OK.b, 0.14)
+            } else if is_bt_saved {
+                Color::from_rgba(COLOR_BLUE.r, COLOR_BLUE.g, COLOR_BLUE.b, 0.08)
+            } else {
+                Color::TRANSPARENT
+            };
+            let row_border = if is_bt_active {
+                COLOR_OK
+            } else if is_bt_saved {
+                Color::from_rgba(COLOR_BLUE.r, COLOR_BLUE.g, COLOR_BLUE.b, 0.45)
+            } else {
+                Color::TRANSPARENT
+            };
 
             bt_rows = bt_rows.push(
-                row![
-                    text(format!("BT{i}")).size(12).color(dot_color),
-                    input,
-                    switch_btn,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                container(
+                    row![
+                        text(format!("BT{i}")).size(12).color(dot_color),
+                        input,
+                        switch_btn,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 6])
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(Background::Color(row_bg)),
+                    border: Border {
+                        color: row_border,
+                        width: if is_bt_active { 1.5 } else { 1.0 },
+                        radius: 7.0.into(),
+                    },
+                    ..Default::default()
+                }),
             );
         }
 
@@ -1098,9 +1137,7 @@ impl App {
             true,
             Message::ToggleLowBatteryNotify,
         );
-        let test_btn = button(text("テスト").size(10))
-            .padding([3, 8])
-            .on_press(Message::TestNotify);
+        let test_btn = mode_button_accent("テスト", false, true, COLOR_BLUE, Message::TestNotify);
 
         let cur_delay = t.map(|snap| snap.central_delay_ms);
         let mut delay_btns = row![text("左手補正").size(11).color(COLOR_MUTED), space::horizontal()].spacing(4);
@@ -1182,19 +1219,79 @@ fn mode_button<'a>(
     enabled: bool,
     msg: Message,
 ) -> Element<'a, Message> {
+    mode_button_accent(label, active, enabled, COLOR_BLUE, msg)
+}
+
+/// Flat-glow button designed for crisp rendering on tiny-skia:
+/// - Active: solid vivid accent fill + sharp flat outer glow halo ring (zero blurry mud)
+/// - Inactive: calm dark slate surface so selected items jump out unmistakably
+fn mode_button_accent<'a>(
+    label: impl Into<String>,
+    active: bool,
+    enabled: bool,
+    accent: Color,
+    msg: Message,
+) -> Element<'a, Message> {
     let mut b = button(text(label.into()).size(11)).padding([4, 9]);
     if enabled {
         b = b.on_press(msg);
     }
+
     if active {
-        b = b.style(|_theme: &Theme, _status| button::Style {
-            background: Some(Background::Color(COLOR_BLUE)),
-            text_color: Color::from_rgb(0.08, 0.10, 0.14),
-            border: Border::default().rounded(6),
+        b = b.style(move |_theme: &Theme, _status| button::Style {
+            background: Some(Background::Color(accent)),
+            text_color: Color::from_rgb(0.05, 0.08, 0.12),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.45),
+                width: 1.0,
+                radius: 5.0.into(),
+            },
             ..Default::default()
         });
+        // Flat crisp outer glow ring (zero blur, razor-sharp on tiny-skia)
+        container(b)
+            .padding(2)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    accent.r, accent.g, accent.b, 0.28,
+                ))),
+                border: Border {
+                    color: Color::from_rgba(accent.r, accent.g, accent.b, 0.72),
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    } else {
+        b = b.style(move |_theme: &Theme, status| {
+            let bg = match status {
+                button::Status::Hovered if enabled => Color::from_rgb(0.18, 0.21, 0.29),
+                button::Status::Pressed if enabled => Color::from_rgb(0.22, 0.26, 0.36),
+                _ => Color::from_rgb(0.11, 0.13, 0.18),
+            };
+            let fg = if enabled {
+                Color::from_rgb(0.76, 0.81, 0.90)
+            } else {
+                Color::from_rgb(0.42, 0.46, 0.54)
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: Border {
+                    color: if enabled {
+                        Color::from_rgb(0.22, 0.25, 0.34)
+                    } else {
+                        Color::from_rgb(0.17, 0.19, 0.26)
+                    },
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            }
+        });
+        container(b).padding(2).into()
     }
-    b.into()
 }
 
 fn battery_card<'a>(
@@ -1238,20 +1335,60 @@ fn battery_card<'a>(
     )
 }
 
-fn status_card<'a>(
+fn status_card_glow<'a>(
     title: &'a str,
     value: &'a str,
     subtitle: &'a str,
     accent: Color,
+    is_active: bool,
 ) -> Element<'a, Message> {
-    card(
+    let inner = container(
         column![
-            text(title).size(11).color(COLOR_MUTED),
+            text(title).size(11).color(if is_active { accent } else { COLOR_MUTED }),
             text(value).size(16).color(accent),
-            text(subtitle).size(10).color(COLOR_MUTED),
+            text(subtitle).size(10).color(if is_active { accent } else { COLOR_MUTED }),
         ]
         .spacing(2),
     )
+    .padding(10)
+    .width(Length::Fill)
+    .style(move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(if is_active {
+            Color::from_rgb(
+                COLOR_CARD_BG.r + (accent.r - COLOR_CARD_BG.r) * 0.10,
+                COLOR_CARD_BG.g + (accent.g - COLOR_CARD_BG.g) * 0.10,
+                COLOR_CARD_BG.b + (accent.b - COLOR_CARD_BG.b) * 0.10,
+            )
+        } else {
+            COLOR_CARD_BG
+        })),
+        border: Border {
+            color: if is_active { accent } else { COLOR_CARD_BORDER },
+            width: if is_active { 1.5 } else { 1.0 },
+            radius: 10.0.into(),
+        },
+        ..Default::default()
+    });
+
+    if is_active {
+        container(inner)
+            .padding(2)
+            .width(Length::Fill)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    accent.r, accent.g, accent.b, 0.18,
+                ))),
+                border: Border {
+                    color: Color::from_rgba(accent.r, accent.g, accent.b, 0.55),
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    } else {
+        container(inner).padding(2).width(Length::Fill).into()
+    }
 }
 
 fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
