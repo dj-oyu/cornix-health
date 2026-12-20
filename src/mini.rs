@@ -1,9 +1,10 @@
 //! High-visibility floating Mini UI widget:
-//! - Idle: chunky custom vector 8-segment LED active layer digit (with glowing halo + ghost segments)
-//!   over a vivid 2-color dual battery background:
+//! - Idle: chunky custom vector 8-segment LED active layer digit floating directly over a vivid
+//!   2-color liquid battery background (no boxy black bezel behind the digit!):
 //!     * Left  (0% outer left  -> 100% center): Electric Cyan (Amber <50%, Crimson <20%)
 //!     * Right (0% outer right -> 100% center): Vivid Emerald (Amber <50%, Crimson <20%)
-//!   The 8th segment (dot) subtly indicates output mode (blue = USB, green = BLE).
+//!   Tiny zero-allocation rising micro-bubbles gently drift inside each filled liquid bar.
+//!   The 8th segment (dot) indicates output mode (blue = USB, green = BLE).
 //! - Hover: dark scrim reveals L/R %, layer name, expand/close icons, and compact USB/BT0/BT1/BT2 pills.
 
 use iced::mouse;
@@ -25,6 +26,7 @@ pub struct MiniState {
     pub can_switch: bool,
     pub layer_accent: Color,
     pub hovered: bool,
+    pub anim_time: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -112,7 +114,7 @@ pub fn view<'a>(state: MiniState, layer_name: String) -> Element<'a, MiniMessage
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_theme: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.03, 0.04, 0.08, 0.76))),
+            background: Some(Background::Color(Color::from_rgba(0.03, 0.04, 0.08, 0.74))),
             ..Default::default()
         })
         .into()
@@ -211,26 +213,98 @@ struct MiniCanvas {
 fn side_colors(pct: Option<u8>, is_left: bool) -> (Color, Color) {
     match pct {
         Some(p) if p < 20 => (
-            Color::from_rgb(0.68, 0.10, 0.16),
-            Color::from_rgb(1.00, 0.28, 0.36),
+            Color::from_rgb(0.66, 0.10, 0.16),
+            Color::from_rgb(1.00, 0.30, 0.38),
         ),
         Some(p) if p < 50 => (
-            Color::from_rgb(0.68, 0.42, 0.06),
-            Color::from_rgb(1.00, 0.74, 0.18),
+            Color::from_rgb(0.64, 0.40, 0.06),
+            Color::from_rgb(1.00, 0.74, 0.20),
         ),
         Some(_) if is_left => (
-            Color::from_rgb(0.02, 0.44, 0.64),
-            Color::from_rgb(0.00, 0.88, 1.00),
+            Color::from_rgb(0.02, 0.42, 0.62),
+            Color::from_rgb(0.06, 0.88, 1.00),
         ),
         Some(_) => (
-            Color::from_rgb(0.05, 0.48, 0.30),
-            Color::from_rgb(0.20, 1.00, 0.58),
+            Color::from_rgb(0.05, 0.46, 0.29),
+            Color::from_rgb(0.24, 1.00, 0.60),
         ),
         None => (
             Color::from_rgba(0.20, 0.23, 0.30, 0.45),
             Color::from_rgba(0.45, 0.50, 0.62, 0.40),
         ),
     }
+}
+
+/// Deterministic zero-allocation micro-bubbles rising inside a filled battery bar.
+fn draw_bubbles(
+    frame: &mut Frame,
+    x_start: f32,
+    width: f32,
+    height: f32,
+    t: f32,
+    seed: f32,
+    pct: u8,
+    edge_color: Color,
+) {
+    if width < 8.0 {
+        return;
+    }
+
+    // Slightly livelier fizz when battery is low (<20%)
+    let speed_boost = if pct < 20 { 1.45 } else { 1.0 };
+
+    // (x_frac, speed, phase, radius, sway_amp)
+    const BUBBLES: [(f32, f32, f32, f32, f32); 7] = [
+        (0.14, 0.22, 0.08, 2.2, 2.6),
+        (0.30, 0.16, 0.42, 3.0, 2.0),
+        (0.47, 0.27, 0.71, 1.6, 3.1),
+        (0.62, 0.19, 0.23, 2.5, 2.4),
+        (0.75, 0.31, 0.85, 1.4, 2.2),
+        (0.86, 0.15, 0.56, 2.8, 1.8),
+        (0.38, 0.24, 0.94, 1.8, 2.9),
+    ];
+
+    for (i, &(x_frac, speed, phase, r, sway)) in BUBBLES.iter().enumerate() {
+        let fi = i as f32;
+        let progress = (t * speed * speed_boost + phase + seed * 0.17).fract();
+        let y = (height - 4.0) - progress * (height - 6.0);
+        let base_x = x_start + x_frac * width;
+        let dx = (t * (1.2 + fi * 0.18) + phase * 6.283 + seed).sin() * sway;
+        let x = (base_x + dx).clamp(x_start + r + 1.0, x_start + width - r - 3.0);
+
+        // Soft fade in at bottom and fade out near top
+        let alpha_env = (progress * 5.0).min(1.0) * ((1.0 - progress) * 3.0).min(1.0);
+        if alpha_env <= 0.03 {
+            continue;
+        }
+
+        let body = Path::circle(Point::new(x, y), r);
+        frame.fill(
+            &body,
+            Color::from_rgba(edge_color.r, edge_color.g, edge_color.b, 0.20 * alpha_env),
+        );
+        frame.stroke(
+            &body,
+            canvas::Stroke::default()
+                .with_color(Color::from_rgba(0.92, 0.99, 1.0, 0.34 * alpha_env))
+                .with_width(0.8),
+        );
+        // Tiny specular highlight dot
+        let speck = Path::circle(Point::new(x - r * 0.32, y - r * 0.32), (r * 0.28).max(0.6));
+        frame.fill(&speck, Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha_env));
+    }
+
+    // Subtle drifting shimmer band along the liquid leading edge
+    let pulse = 0.5 + 0.5 * (t * 1.6 + seed).sin();
+    let shimmer_y = (height - 10.0) * (1.0 - ((t * 0.18 + seed * 0.3).fract()));
+    let shimmer = Path::circle(
+        Point::new(x_start + width * 0.5, shimmer_y + 5.0),
+        10.0 + pulse * 4.0,
+    );
+    frame.fill(
+        &shimmer,
+        Color::from_rgba(edge_color.r, edge_color.g, edge_color.b, 0.06),
+    );
 }
 
 /// 7-segment bitmask: bit0=A(top), bit1=B(tr), bit2=C(br), bit3=D(bot), bit4=E(bl), bit5=F(tl), bit6=G(mid)
@@ -290,88 +364,80 @@ fn draw_8seg_digit(
     halo_color: Color,
     dp_color: Option<Color>,
 ) {
-    let slant = 0.11_f32; // slight sporty italic slant
+    let slant = 0.11_f32;
     let w = height * 0.54;
     let half_w = w * 0.5;
     let half_h = height * 0.5;
-    let thick = (height * 0.145).max(4.5);
+    let thick = (height * 0.15).max(5.0);
     let gap = 1.6_f32;
     let h_len = w - thick * 0.9 - gap;
     let v_len = half_h - thick * 0.5 - gap * 1.1;
 
-    // Dark recessed bezel pill behind the 8-segment readout for maximum distance contrast
-    let pad_x = 18.0;
-    let pad_y = 7.0;
-    let bezel_w = w + pad_x * 2.0 + 10.0; // room for 8th dot segment
-    let bezel_h = height + pad_y * 2.0;
-    let bezel_rect = Path::rounded_rectangle(
-        Point::new(center.x - bezel_w * 0.5, center.y - bezel_h * 0.5),
-        Size::new(bezel_w, bezel_h),
-        8.0.into(),
-    );
-    frame.fill(&bezel_rect, Color::from_rgba(0.03, 0.04, 0.07, 0.80));
-    frame.stroke(
-        &bezel_rect,
-        canvas::Stroke::default()
-            .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.22))
-            .with_width(1.2),
-    );
-
     let ox = center.x - 4.0;
     let oy = center.y;
 
-    let segs = [
-        // A (top)
-        hex_h_seg(ox + half_h * slant, oy - half_h, h_len, thick, slant),
-        // B (top right)
-        hex_v_seg(ox + half_w, oy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
-        // C (bottom right)
-        hex_v_seg(ox + half_w, oy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
-        // D (bottom)
-        hex_h_seg(ox - half_h * slant, oy + half_h, h_len, thick, slant),
-        // E (bottom left)
-        hex_v_seg(ox - half_w, oy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
-        // F (top left)
-        hex_v_seg(ox - half_w, oy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
-        // G (middle)
-        hex_h_seg(ox, oy, h_len, thick, slant),
-    ];
+    let segs_at = |dx: f32, dy: f32| {
+        [
+            hex_h_seg(ox + dx + half_h * slant, oy + dy - half_h, h_len, thick, slant),
+            hex_v_seg(ox + dx + half_w, oy + dy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
+            hex_v_seg(ox + dx + half_w, oy + dy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
+            hex_h_seg(ox + dx - half_h * slant, oy + dy + half_h, h_len, thick, slant),
+            hex_v_seg(ox + dx - half_w, oy + dy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
+            hex_v_seg(ox + dx - half_w, oy + dy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
+            hex_h_seg(ox + dx, oy + dy, h_len, thick, slant),
+        ]
+    };
 
+    let segs = segs_at(0.0, 0.0);
+    let shadow_segs = segs_at(1.8, 2.0);
     let mask = segment_mask(digit);
-    let ghost = Color::from_rgba(1.0, 1.0, 1.0, 0.07);
-    let halo = Color::from_rgba(halo_color.r, halo_color.g, halo_color.b, 0.50);
-    let core = Color::from_rgb(0.98, 0.99, 1.0);
 
-    // Draw unlit ghost segments first
+    // Subtle unlit ghost segments (floating straight on the liquid, zero box!)
+    let ghost = Color::from_rgba(0.0, 0.0, 0.0, 0.14);
     for (i, path) in segs.iter().enumerate() {
         if (mask & (1 << i)) == 0 {
             frame.fill(path, ghost);
         }
     }
 
-    // Draw lit segments with glow halo + crisp bright white core
+    // Crisp drop shadow + dark outline so the white LED floats cleanly over bright Cyan/Emerald
+    for (i, spath) in shadow_segs.iter().enumerate() {
+        if (mask & (1 << i)) != 0 {
+            frame.fill(spath, Color::from_rgba(0.0, 0.0, 0.0, 0.42));
+        }
+    }
+    let halo = Color::from_rgba(halo_color.r, halo_color.g, halo_color.b, 0.55);
+    let core = Color::from_rgb(0.99, 1.0, 1.0);
     for (i, path) in segs.iter().enumerate() {
         if (mask & (1 << i)) != 0 {
             frame.stroke(
                 path,
                 canvas::Stroke::default()
+                    .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))
+                    .with_width(3.6),
+            );
+            frame.stroke(
+                path,
+                canvas::Stroke::default()
                     .with_color(halo)
-                    .with_width(5.0),
+                    .with_width(2.0),
             );
             frame.fill(path, core);
         }
     }
 
-    // 8th segment: decimal status dot (blue = USB, green = BLE, dim = unknown)
+    // 8th segment: decimal status dot (blue = USB, green = BLE)
     let dot_center = Point::new(ox + half_w + 11.5, oy + half_h - thick * 0.35);
-    let dot_r = (thick * 0.52).max(3.0);
+    let dot_r = (thick * 0.52).max(3.2);
+    let dot_shadow = Path::circle(Point::new(dot_center.x + 1.2, dot_center.y + 1.4), dot_r);
     let dot_path = Path::circle(dot_center, dot_r);
     if let Some(dc) = dp_color {
+        frame.fill(&dot_shadow, Color::from_rgba(0.0, 0.0, 0.0, 0.40));
         frame.stroke(
             &dot_path,
             canvas::Stroke::default()
                 .with_color(Color::from_rgba(dc.r, dc.g, dc.b, 0.55))
-                .with_width(4.0),
+                .with_width(3.2),
         );
         frame.fill(&dot_path, dc);
     } else {
@@ -399,22 +465,22 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
         // Deep obsidian empty track for razor-sharp contrast
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), Color::from_rgb(0.03, 0.04, 0.07));
 
-        // Left battery (Electric Cyan by default): 0% outer left -> 100% center
+        // Left battery (Electric Cyan): 0% outer left -> 100% center
         let (l_fill, l_edge) = side_colors(s.left_pct, true);
         if let Some(p) = s.left_pct {
             let ratio = (p.min(100) as f32) / 100.0;
             let fw = mid * ratio;
             if fw > 0.5 {
                 frame.fill_rectangle(Point::ORIGIN, Size::new(fw, h), l_fill);
-                // Top & bottom vivid accent strips so the side color pops even from afar
+                draw_bubbles(&mut frame, 0.0, fw, h, s.anim_time, 1.3, p, l_edge);
                 frame.fill_rectangle(Point::ORIGIN, Size::new(fw, 3.0), l_edge);
                 frame.fill_rectangle(Point::new(0.0, h - 3.0), Size::new(fw, 3.0), l_edge);
-                let edge_x = (fw - 3.0).max(0.0);
-                frame.fill_rectangle(Point::new(edge_x, 0.0), Size::new(3.0, h), l_edge);
+                let edge_x = (fw - 2.5).max(0.0);
+                frame.fill_rectangle(Point::new(edge_x, 0.0), Size::new(2.5, h), l_edge);
             }
         }
 
-        // Right battery (Vivid Emerald by default): 0% outer right -> 100% center
+        // Right battery (Vivid Emerald): 0% outer right -> 100% center
         let (r_fill, r_edge) = side_colors(s.right_pct, false);
         if let Some(p) = s.right_pct {
             let ratio = (p.min(100) as f32) / 100.0;
@@ -422,13 +488,14 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
             if fw > 0.5 {
                 let start_x = w - fw;
                 frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, h), r_fill);
+                draw_bubbles(&mut frame, start_x, fw, h, s.anim_time, 4.7, p, r_edge);
                 frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, 3.0), r_edge);
                 frame.fill_rectangle(Point::new(start_x, h - 3.0), Size::new(fw, 3.0), r_edge);
-                frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(3.0, h), r_edge);
+                frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(2.5, h), r_edge);
             }
         }
 
-        // Subtle 25/50/75% grid ticks along top & bottom edges
+        // Subtle 25/50/75% grid ticks along bottom edge
         for frac in [0.25_f32, 0.5, 0.75] {
             for tx in [mid * frac, w - mid * frac] {
                 let tick_h = if (frac - 0.5).abs() < 0.01 { 7.0 } else { 4.0 };
@@ -442,12 +509,12 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
 
         // Crisp center 100% target seam
         frame.fill_rectangle(
-            Point::new(mid - 1.0, 0.0),
-            Size::new(2.0, h),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.42),
+            Point::new(mid - 0.75, 0.0),
+            Size::new(1.5, h),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.36),
         );
 
-        // Draw chunky 8-segment LED layer digit when not hovered
+        // Floating 8-segment LED layer digit (no black bezel!)
         if !s.hovered {
             let dp_color = match s.conn_mode {
                 Some(0) => Some(Color::from_rgb(0.20, 0.85, 1.0)),  // USB = Cyan-blue
@@ -457,7 +524,7 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
             draw_8seg_digit(
                 &mut frame,
                 Point::new(mid, h * 0.5),
-                44.0,
+                46.0,
                 s.active_layer,
                 s.layer_accent,
                 dp_color,

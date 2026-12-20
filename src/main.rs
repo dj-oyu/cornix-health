@@ -123,6 +123,7 @@ struct App {
     main_window: Option<window::Id>,
     mini_window: Option<window::Id>,
     mini_hovered: bool,
+    mini_anim_start: Instant,
     last_refresh: Instant,
 }
 
@@ -222,6 +223,7 @@ impl App {
             main_window,
             mini_window,
             mini_hovered: false,
+            mini_anim_start: Instant::now(),
             last_refresh: Instant::now(),
         };
 
@@ -607,6 +609,7 @@ impl App {
                 can_switch: self.hid_connected || self.status.ble_connected,
                 layer_accent,
                 hovered: self.mini_hovered,
+                anim_time: self.mini_anim_start.elapsed().as_secs_f32(),
             };
             return mini::view(state, layer_name).map(Message::Mini);
         }
