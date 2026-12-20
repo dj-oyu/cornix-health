@@ -235,9 +235,56 @@ fn side_colors(pct: Option<u8>, is_left: bool) -> (Color, Color) {
     }
 }
 
-/// Manga screentone / gravure halftone dot grid where "bubbles" are purely emergent motion:
-/// No separate bubble shapes are drawn — invisible buoyant pockets rise through the ink,
-/// subtly parting, swelling, and relaxing the halftone dots as they pass.
+/// Append an 8-sided circle approximation directly into a batched Builder (zero bezier tessellation).
+#[inline]
+fn push_oct_dot(b: &mut Builder, cx: f32, cy: f32, r: f32) {
+    // cos/sin(45 deg) = 0.70710677
+    let d = r * 0.707_106_77;
+    b.move_to(Point::new(cx + r, cy));
+    b.line_to(Point::new(cx + d, cy + d));
+    b.line_to(Point::new(cx, cy + r));
+    b.line_to(Point::new(cx - d, cy + d));
+    b.line_to(Point::new(cx - r, cy));
+    b.line_to(Point::new(cx - d, cy - d));
+    b.line_to(Point::new(cx, cy - r));
+    b.line_to(Point::new(cx + d, cy - d));
+    b.close();
+}
+
+/// Append a horizontal hexagonal LED segment into a batched Builder.
+#[inline]
+fn push_hex_h(b: &mut Builder, cx: f32, cy: f32, len: f32, thick: f32, slant: f32) {
+    let hw = len * 0.5;
+    let ht = thick * 0.5;
+    let cap = ht * 0.92;
+    let p = |x: f32, y: f32| Point::new(cx + x - (y * slant), cy + y);
+    b.move_to(p(-hw, 0.0));
+    b.line_to(p(-hw + cap, -ht));
+    b.line_to(p(hw - cap, -ht));
+    b.line_to(p(hw, 0.0));
+    b.line_to(p(hw - cap, ht));
+    b.line_to(p(-hw + cap, ht));
+    b.close();
+}
+
+/// Append a vertical hexagonal LED segment into a batched Builder.
+#[inline]
+fn push_hex_v(b: &mut Builder, cx: f32, cy: f32, len: f32, thick: f32, slant: f32, dy_base: f32) {
+    let hl = len * 0.5;
+    let ht = thick * 0.5;
+    let cap = ht * 0.92;
+    let p = |x: f32, y: f32| Point::new(cx + x - ((dy_base + y) * slant), cy + y);
+    b.move_to(p(0.0, -hl));
+    b.line_to(p(ht, -hl + cap));
+    b.line_to(p(ht, hl - cap));
+    b.line_to(p(0.0, hl));
+    b.line_to(p(-ht, hl - cap));
+    b.line_to(p(-ht, -hl + cap));
+    b.close();
+}
+
+/// Batched Lichtenstein Ben-Day halftone dot field where "bubbles" are purely emergent motion.
+/// Quantizes dots into 4 alpha buckets so ~360 dots render in just 4 draw calls instead of ~360.
 fn draw_living_halftone(
     frame: &mut Frame,
     x_start: f32,
@@ -253,6 +300,7 @@ fn draw_living_halftone(
     }
 
     const STEP: f32 = 6.5;
+    const BUCKET_ALPHAS: [f32; 4] = [0.12, 0.21, 0.30, 0.39];
     let speed_boost = if pct < 20 { 1.45 } else { 1.0 };
 
     // 3 invisible rising buoyant pockets: (x_frac, speed, phase, influence_radius, sway_amp)
@@ -262,62 +310,67 @@ fn draw_living_halftone(
         (0.44, 0.25, 0.83, 13.0, 6.0),
     ];
 
-    let mut pockets = [(0.0_f32, 0.0_f32, 1.0_f32); 3];
+    let mut pockets = [(0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32); 3];
     for (k, &(x_frac, speed, phase, rad, sway)) in POCKETS.iter().enumerate() {
         let progress = (t * speed * speed_boost + phase + seed * 0.19).fract();
         let py = (height + rad * 0.6) - progress * (height + rad * 1.4);
         let px = x_frac * width + (t * (1.1 + k as f32 * 0.27) + phase * 6.283 + seed).sin() * sway;
-        pockets[k] = (px, py, rad);
+        pockets[k] = (px, py, rad, rad * rad);
     }
+
+    let mut buckets = [
+        Builder::new(),
+        Builder::new(),
+        Builder::new(),
+        Builder::new(),
+    ];
+    let mut has_any = [false; 4];
 
     let rows = (height / STEP) as i32 + 1;
     let cols = (width / STEP) as i32 + 2;
+    let inv_w = 1.0 / width;
+    let inv_h = 1.0 / height;
 
     for row in 0..rows {
         let base_y = row as f32 * STEP + STEP * 0.5;
         if base_y < 0.0 || base_y > height {
             continue;
         }
-        // Stagger odd rows by half-step for a classic 45-degree print screentone feel
+        let y_t = (base_y * inv_h).clamp(0.0, 1.0);
+        let y_factor = 0.52 + 0.48 * y_t;
         let x_offset = if row % 2 == 1 { STEP * 0.5 } else { 0.0 };
+
         for col in 0..cols {
             let base_lx = col as f32 * STEP + x_offset;
             if base_lx < 0.5 || base_lx > width - 0.5 {
                 continue;
             }
 
-            // Classic Ben-Day / manga screentone gradient:
-            // tapers delicately toward the top-outer edge, grows bolder toward bottom-inner edge
             let edge_t = if is_left {
-                base_lx / width
+                base_lx * inv_w
             } else {
-                1.0 - (base_lx / width)
+                1.0 - (base_lx * inv_w)
             };
-            let y_t = (base_y / height).clamp(0.0, 1.0);
-            let grad = (0.35 + 0.65 * edge_t.powf(1.15)) * (0.52 + 0.48 * y_t);
+            let grad = (0.35 + 0.65 * edge_t * edge_t.sqrt().sqrt()) * y_factor;
             let base_r = 0.52 + grad * 2.08;
             let base_alpha = 0.15 + grad * 0.19;
 
-            // Accumulate buoyant pocket displacement & ring-wave swell on this dot
             let mut dx = 0.0_f32;
             let mut dy = 0.0_f32;
             let mut r_scale = 1.0_f32;
             let mut alpha_shift = 0.0_f32;
 
-            for &(px, py, rad) in &pockets {
+            for &(px, py, rad, r2) in &pockets {
                 let vx = base_lx - px;
                 let vy = base_y - py;
                 let d2 = vx * vx + vy * vy;
-                let r2 = rad * rad;
                 if d2 < r2 && d2 > 0.001 {
                     let d = d2.sqrt();
-                    let norm = d / rad; // 0 at pocket center -> 1 at edge
+                    let norm = d / rad;
                     let falloff = (1.0 - norm) * (1.0 - norm);
-                    // Dots part gently outward around the rising pocket, creating a negative void
-                    let push = falloff * 3.0;
-                    dx += (vx / d) * push;
-                    dy += (vy / d) * push * 0.75;
-                    // Inside center shrinks softly; outer rim swells subtly (bubble-wall tension)
+                    let push = (falloff * 3.0) / d;
+                    dx += vx * push;
+                    dy += vy * push * 0.75;
                     let ring = (norm * std::f32::consts::PI).sin();
                     r_scale += ring * 0.42 - falloff * 0.58;
                     alpha_shift += ring * 0.11 - falloff * 0.12;
@@ -329,8 +382,15 @@ fn draw_living_halftone(
             let r = (base_r * r_scale).max(0.28);
             let alpha = (base_alpha + alpha_shift).clamp(0.05, 0.44);
 
-            let dot = Path::circle(Point::new(x_start + lx, y), r);
-            frame.fill(&dot, Color::from_rgba(0.0, 0.0, 0.0, alpha));
+            let bucket_idx = ((alpha - 0.06) / 0.10).clamp(0.0, 3.0) as usize;
+            push_oct_dot(&mut buckets[bucket_idx], x_start + lx, y, r);
+            has_any[bucket_idx] = true;
+        }
+    }
+
+    for (i, b) in buckets.into_iter().enumerate() {
+        if has_any[i] {
+            frame.fill(&b.build(), Color::from_rgba(0.0, 0.0, 0.0, BUCKET_ALPHAS[i]));
         }
     }
 }
@@ -352,38 +412,6 @@ fn segment_mask(digit: Option<u8>) -> u8 {
     }
 }
 
-fn hex_h_seg(cx: f32, cy: f32, len: f32, thick: f32, slant: f32) -> Path {
-    let hw = len * 0.5;
-    let ht = thick * 0.5;
-    let cap = ht * 0.92;
-    let mut b = Builder::new();
-    let p = |x: f32, y: f32| Point::new(cx + x - (y * slant), cy + y);
-    b.move_to(p(-hw, 0.0));
-    b.line_to(p(-hw + cap, -ht));
-    b.line_to(p(hw - cap, -ht));
-    b.line_to(p(hw, 0.0));
-    b.line_to(p(hw - cap, ht));
-    b.line_to(p(-hw + cap, ht));
-    b.close();
-    b.build()
-}
-
-fn hex_v_seg(cx: f32, cy: f32, len: f32, thick: f32, slant: f32, dy_base: f32) -> Path {
-    let hl = len * 0.5;
-    let ht = thick * 0.5;
-    let cap = ht * 0.92;
-    let mut b = Builder::new();
-    let p = |x: f32, y: f32| Point::new(cx + x - ((dy_base + y) * slant), cy + y);
-    b.move_to(p(0.0, -hl));
-    b.line_to(p(ht, -hl + cap));
-    b.line_to(p(ht, hl - cap));
-    b.line_to(p(0.0, hl));
-    b.line_to(p(-ht, hl - cap));
-    b.line_to(p(-ht, -hl + cap));
-    b.close();
-    b.build()
-}
-
 fn draw_8seg_digit(
     frame: &mut Frame,
     center: Point,
@@ -403,38 +431,46 @@ fn draw_8seg_digit(
 
     let ox = center.x - 4.0;
     let oy = center.y;
-
-    let segs_at = |dx: f32, dy: f32| {
-        [
-            hex_h_seg(ox + dx + half_h * slant, oy + dy - half_h, h_len, thick, slant),
-            hex_v_seg(ox + dx + half_w, oy + dy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
-            hex_v_seg(ox + dx + half_w, oy + dy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
-            hex_h_seg(ox + dx - half_h * slant, oy + dy + half_h, h_len, thick, slant),
-            hex_v_seg(ox + dx - half_w, oy + dy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
-            hex_v_seg(ox + dx - half_w, oy + dy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
-            hex_h_seg(ox + dx, oy + dy, h_len, thick, slant),
-        ]
-    };
-
-    let segs = segs_at(0.0, 0.0);
     let mask = segment_mask(digit);
+
+    let mut unlit_b = Builder::new();
+    let mut lit_b = Builder::new();
+    let mut any_unlit = false;
+    let mut any_lit = false;
+
+    for i in 0..7u8 {
+        let target = if (mask & (1 << i)) != 0 {
+            any_lit = true;
+            &mut lit_b
+        } else {
+            any_unlit = true;
+            &mut unlit_b
+        };
+        match i {
+            0 => push_hex_h(target, ox + half_h * slant, oy - half_h, h_len, thick, slant),
+            1 => push_hex_v(target, ox + half_w, oy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
+            2 => push_hex_v(target, ox + half_w, oy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
+            3 => push_hex_h(target, ox - half_h * slant, oy + half_h, h_len, thick, slant),
+            4 => push_hex_v(target, ox - half_w, oy + half_h * 0.5, v_len, thick, slant, half_h * 0.5),
+            5 => push_hex_v(target, ox - half_w, oy - half_h * 0.5, v_len, thick, slant, -half_h * 0.5),
+            _ => push_hex_h(target, ox, oy, h_len, thick, slant),
+        }
+    }
 
     // Subtle organic Nixie neon gas shimmer (~±4% breathing + tiny harmonic ripple)
     let flicker = 0.96 + 0.04 * (anim_time * 3.1).sin() * (anim_time * 7.3 + 0.8).cos();
 
-    // Unlit cathodes: faint dark metallic wire silhouette (reads like stacked electrodes in glass)
+    // Unlit cathodes: batched faint dark metallic wire silhouette
     let cathode_fill = Color::from_rgba(0.10, 0.06, 0.04, 0.16);
-    let cathode_wire = Color::from_rgba(0.0, 0.0, 0.0, 0.18);
-    for (i, path) in segs.iter().enumerate() {
-        if (mask & (1 << i)) == 0 {
-            frame.fill(path, cathode_fill);
-            frame.stroke(
-                path,
-                canvas::Stroke::default()
-                    .with_color(cathode_wire)
-                    .with_width(0.8),
-            );
-        }
+    if any_unlit {
+        let unlit_path = unlit_b.build();
+        frame.fill(&unlit_path, cathode_fill);
+        frame.stroke(
+            &unlit_path,
+            canvas::Stroke::default()
+                .with_color(Color::from_rgba(0.0, 0.0, 0.0, 0.18))
+                .with_width(0.8),
+        );
     }
 
     // Broad warm ambient plasma cloud behind the active digit
@@ -444,46 +480,28 @@ fn draw_8seg_digit(
         Color::from_rgba(1.00, 0.34, 0.04, 0.14 * flicker),
     );
 
-    // Multi-pass Nixie discharge glow on lit segments:
-    // 1) Wide deep orange-red neon bloom
-    // 2) Saturated tangerine plasma aura
-    // 3) Crisp warm gold-amber rim
-    // 4) Incandescent cream-peach cathode core
-    let bloom_outer = Color::from_rgba(1.00, 0.25, 0.02, 0.22 * flicker);
-    let bloom_mid = Color::from_rgba(1.00, 0.44, 0.06, 0.42 * flicker);
-    let rim_gold = Color::from_rgba(1.00, 0.72, 0.22, 0.88 * flicker);
-    let core_cream = Color::from_rgb(1.00, 0.94, 0.80);
-
-    for (i, path) in segs.iter().enumerate() {
-        if (mask & (1 << i)) != 0 {
-            frame.stroke(
-                path,
-                canvas::Stroke::default()
-                    .with_color(bloom_outer)
-                    .with_width(13.0),
-            );
-        }
-    }
-    for (i, path) in segs.iter().enumerate() {
-        if (mask & (1 << i)) != 0 {
-            frame.stroke(
-                path,
-                canvas::Stroke::default()
-                    .with_color(bloom_mid)
-                    .with_width(7.0),
-            );
-        }
-    }
-    for (i, path) in segs.iter().enumerate() {
-        if (mask & (1 << i)) != 0 {
-            frame.stroke(
-                path,
-                canvas::Stroke::default()
-                    .with_color(rim_gold)
-                    .with_width(3.0),
-            );
-            frame.fill(path, core_cream);
-        }
+    // Batched multi-pass Nixie discharge glow (only 4 draw calls total for the entire digit!)
+    if any_lit {
+        let lit_path = lit_b.build();
+        frame.stroke(
+            &lit_path,
+            canvas::Stroke::default()
+                .with_color(Color::from_rgba(1.00, 0.25, 0.02, 0.22 * flicker))
+                .with_width(13.0),
+        );
+        frame.stroke(
+            &lit_path,
+            canvas::Stroke::default()
+                .with_color(Color::from_rgba(1.00, 0.44, 0.06, 0.42 * flicker))
+                .with_width(7.0),
+        );
+        frame.stroke(
+            &lit_path,
+            canvas::Stroke::default()
+                .with_color(Color::from_rgba(1.00, 0.72, 0.22, 0.88 * flicker))
+                .with_width(3.0),
+        );
+        frame.fill(&lit_path, Color::from_rgb(1.00, 0.94, 0.80));
     }
 
     // 8th segment: glowing glass neon pilot dot (blue = USB, green = BLE)
@@ -540,7 +558,9 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
                 frame.fill_rectangle(Point::ORIGIN, Size::new(fw, h), l_fill);
                 frame.fill_rectangle(Point::new(0.0, h * 0.55), Size::new(fw, h * 0.45), Color::from_rgba(0.0, 0.0, 0.0, 0.10));
                 frame.fill_rectangle(Point::ORIGIN, Size::new(fw, h * 0.25), Color::from_rgba(1.0, 1.0, 1.0, 0.07));
-                draw_living_halftone(&mut frame, 0.0, fw, h, true, s.anim_time, 1.3, p);
+                if !s.hovered {
+                    draw_living_halftone(&mut frame, 0.0, fw, h, true, s.anim_time, 1.3, p);
+                }
             }
         }
 
@@ -554,7 +574,9 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
                 frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, h), r_fill);
                 frame.fill_rectangle(Point::new(start_x, h * 0.55), Size::new(fw, h * 0.45), Color::from_rgba(0.0, 0.0, 0.0, 0.10));
                 frame.fill_rectangle(Point::new(start_x, 0.0), Size::new(fw, h * 0.25), Color::from_rgba(1.0, 1.0, 1.0, 0.07));
-                draw_living_halftone(&mut frame, start_x, fw, h, false, s.anim_time, 4.7, p);
+                if !s.hovered {
+                    draw_living_halftone(&mut frame, start_x, fw, h, false, s.anim_time, 4.7, p);
+                }
             }
         }
 

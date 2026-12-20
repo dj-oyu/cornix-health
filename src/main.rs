@@ -22,7 +22,8 @@ use std::time::Instant;
 use tray::{TrayAction, TrayController};
 
 const POLL_INTERVAL_SECS: u64 = 3;
-const UI_TICK_MS: u64 = 50;
+const UI_TICK_ANIM_MS: u64 = 80; // ~12.5 FPS when Mini UI is visible & unhovered
+const UI_TICK_IDLE_MS: u64 = 250; // 4 FPS when tray-only or hovered
 
 const COLOR_OK: Color = Color::from_rgb(0.28, 0.84, 0.56);
 const COLOR_BLUE: Color = Color::from_rgb(0.42, 0.64, 1.0);
@@ -506,7 +507,9 @@ impl App {
                     }
                 }
 
-                if self.last_refresh.elapsed() >= Duration::from_secs(POLL_INTERVAL_SECS) {
+                if !self.hid_connected
+                    && self.last_refresh.elapsed() >= Duration::from_secs(POLL_INTERVAL_SECS)
+                {
                     self.status = cornix::read_status();
                     self.last_refresh = Instant::now();
                     self.check_low_battery_alerts();
@@ -578,8 +581,13 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let tick_ms = if self.mini_window.is_some() && !self.mini_hovered {
+            UI_TICK_ANIM_MS
+        } else {
+            UI_TICK_IDLE_MS
+        };
         Subscription::batch([
-            time::every(Duration::from_millis(UI_TICK_MS)).map(|_| Message::Tick),
+            time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
         ])
