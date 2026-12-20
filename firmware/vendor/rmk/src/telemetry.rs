@@ -24,6 +24,25 @@ const DEFAULT_CENTRAL_DELAY_MS: u8 = 5;
 
 static IS_CENTRAL: AtomicBool = AtomicBool::new(false);
 static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
+
+// Live Tap Dance (Morse) telemetry state
+static MORSE_STATE: AtomicU8 = AtomicU8::new(0);
+static MORSE_INDEX: AtomicU8 = AtomicU8::new(0xFF);
+static MORSE_PATTERN: AtomicU16 = AtomicU16::new(1);
+static MORSE_REM_MS: AtomicU16 = AtomicU16::new(0);
+static MORSE_TOTAL_DIV2: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn update_morse(state: u8, index: u8, pattern: u16, rem_ms: u16, total_ms: u16) {
+    let total_div2 = (total_ms / 2).min(255) as u8;
+    let o_s = MORSE_STATE.swap(state, Ordering::Release);
+    let o_i = MORSE_INDEX.swap(index, Ordering::Release);
+    let o_p = MORSE_PATTERN.swap(pattern, Ordering::Release);
+    MORSE_REM_MS.store(rem_ms, Ordering::Release);
+    MORSE_TOTAL_DIV2.store(total_div2, Ordering::Release);
+    if o_s != state || o_i != index || o_p != pattern {
+        notify_changed();
+    }
+}
 pub static LEFT_DELAY_CHANNEL: Channel<RawMutex, (Instant, KeyboardEvent), 16> = Channel::new();
 
 pub fn mark_central() {
@@ -213,6 +232,15 @@ pub(crate) fn build_packet(cmd: u8, status: u8) -> [u8; 32] {
     pkt[22] = CENTRAL_DELAY_MS.load(Ordering::Acquire);
     pkt[23] = crate::cornix_led::get_brightness();
     pkt[24] = crate::cornix_led::get_flags();
+    pkt[25] = MORSE_STATE.load(Ordering::Acquire);
+    pkt[26] = MORSE_INDEX.load(Ordering::Acquire);
+    let mp = MORSE_PATTERN.load(Ordering::Acquire).to_le_bytes();
+    pkt[27] = mp[0];
+    pkt[28] = mp[1];
+    let mr = MORSE_REM_MS.load(Ordering::Acquire).to_le_bytes();
+    pkt[29] = mr[0];
+    pkt[30] = mr[1];
+    pkt[31] = MORSE_TOTAL_DIV2.load(Ordering::Acquire);
 
     pkt
 }

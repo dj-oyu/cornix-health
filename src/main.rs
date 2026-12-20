@@ -35,6 +35,18 @@ const COLOR_CARD_BORDER: Color = Color::from_rgb(0.22, 0.25, 0.34);
 const COLOR_PILL_OFF: Color = Color::from_rgb(0.10, 0.11, 0.16);
 const COLOR_PILL_HELD: Color = Color::from_rgb(0.20, 0.31, 0.48);
 
+fn format_morse_symbols(pattern: u16) -> String {
+    if pattern <= 1 {
+        return String::new();
+    }
+    let bits = 16 - pattern.leading_zeros() as usize;
+    let mut s = String::new();
+    for i in (0..bits.saturating_sub(1)).rev().take(6) {
+        s.push(if ((pattern >> i) & 1) != 0 { '－' } else { '・' });
+    }
+    s
+}
+
 fn layer_palette_color(index: u8) -> Color {
     match index % (LAYER_PALETTE_NAMES.len() as u8) {
         0 => Color::from_rgb(0.42, 0.64, 1.0),  // 青
@@ -111,6 +123,7 @@ fn main() -> iced::Result {
 struct App {
     status: CornixStatus,
     telemetry: Option<TelemetrySnapshot>,
+    telemetry_at: Instant,
     hid_connected: bool,
     hid_client: HidClient,
     hid_error: Option<String>,
@@ -211,6 +224,7 @@ impl App {
         let app = Self {
             status,
             telemetry: None,
+            telemetry_at: Instant::now(),
             hid_connected: false,
             hid_client,
             hid_error: None,
@@ -498,6 +512,7 @@ impl App {
                         HidEvent::Snapshot(snap) => {
                             self.hid_connected = true;
                             self.telemetry = Some(snap);
+                            self.telemetry_at = Instant::now();
                             self.check_low_battery_alerts();
                             tray_dirty = true;
                         }
@@ -608,6 +623,16 @@ impl App {
                 .map(|l| self.config.layer_display_name(l))
                 .unwrap_or_else(|| "--".to_string());
 
+            let (morse_state, morse_pattern, morse_progress) = match t {
+                Some(snap) if snap.morse_state != 0 => {
+                    let elapsed_ms = self.telemetry_at.elapsed().as_millis() as f32;
+                    let rem = (snap.morse_rem_ms as f32 - elapsed_ms).max(0.0);
+                    let denom = (snap.morse_total_ms as f32).max(snap.morse_rem_ms as f32).max(1.0);
+                    (snap.morse_state, snap.morse_pattern, (rem / denom).clamp(0.0, 1.0))
+                }
+                _ => (0, 1, 0.0),
+            };
+
             let state = MiniState {
                 active_layer,
                 left_pct,
@@ -618,6 +643,9 @@ impl App {
                 layer_accent,
                 hovered: self.mini_hovered,
                 anim_time: self.mini_anim_start.elapsed().as_secs_f32(),
+                morse_state,
+                morse_pattern,
+                morse_progress,
             };
             return mini::view(state, layer_name).map(Message::Mini);
         }
@@ -831,6 +859,31 @@ impl App {
                 .align_y(Alignment::Center),
             );
             layer_items = layer_items.push(pills);
+            if snap.morse_state != 0 {
+                let td_name = if snap.morse_index == 0xFF {
+                    "TapHold".to_string()
+                } else {
+                    format!("TD({})", snap.morse_index)
+                };
+                let state_label = match snap.morse_state {
+                    1 => "判定中",
+                    2 => "ホールド",
+                    3 => "連打待ち",
+                    4 => "保持中",
+                    _ => "",
+                };
+                let pat = format_morse_symbols(snap.morse_pattern);
+                let elapsed_ms = self.telemetry_at.elapsed().as_millis() as u64;
+                let rem = (snap.morse_rem_ms as u64).saturating_sub(elapsed_ms);
+                let detail = if snap.morse_state == 1 || snap.morse_state == 3 {
+                    format!("{td_name}  {pat}  {state_label} ({rem}ms)")
+                } else {
+                    format!("{td_name}  {pat}  {state_label}")
+                };
+                layer_items = layer_items.push(
+                    text(detail).size(11).color(Color::from_rgb(1.0, 0.78, 0.28)),
+                );
+            }
         } else {
             layer_items = layer_items.push(
                 row![

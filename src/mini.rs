@@ -27,6 +27,11 @@ pub struct MiniState {
     pub layer_accent: Color,
     pub hovered: bool,
     pub anim_time: f32,
+    /// Live Tap Dance (Morse) state: 0=idle, 1=Pressed, 2=Holding, 3=Released, 4=Executed
+    pub morse_state: u8,
+    pub morse_pattern: u16,
+    /// 0.0..=1.0 countdown progress while Pressed/Released
+    pub morse_progress: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -529,6 +534,76 @@ fn draw_8seg_digit(
     }
 }
 
+/// Renders a minimal glowing Morse (・ / －) HUD along the bottom edge while a Tap Dance key is active.
+fn draw_morse_hud(frame: &mut Frame, w: f32, h: f32, state: u8, pattern: u16, progress: f32) {
+    let warm_core = Color::from_rgb(1.00, 0.92, 0.72);
+    let warm_glow = Color::from_rgba(1.00, 0.48, 0.08, 0.45);
+    let bar_y = h - 3.0;
+
+    // 1. Subtle countdown progress line along the bottom edge during Pressed(1) / Released(3)
+    if state == 1 || state == 3 {
+        let p = progress.clamp(0.0, 1.0);
+        let bw = (w - 16.0) * p;
+        if bw > 1.0 {
+            let bx = (w - bw) * 0.5;
+            frame.fill_rectangle(
+                Point::new(bx, bar_y),
+                Size::new(bw, 2.2),
+                if state == 1 {
+                    Color::from_rgba(1.00, 0.68, 0.18, 0.90)
+                } else {
+                    Color::from_rgba(1.00, 0.86, 0.55, 0.60)
+                },
+            );
+        }
+    } else {
+        // Solid bright hold line for Holding(2) / Executed(4)
+        frame.fill_rectangle(
+            Point::new(8.0, bar_y),
+            Size::new(w - 16.0, 2.2),
+            Color::from_rgba(1.00, 0.52, 0.10, 0.95),
+        );
+    }
+
+    // 2. Decode RMK MorsePattern (leading 1-bit marks start; following bits 0=dot, 1=dash)
+    let mut b = Builder::new();
+    let mut x = 10.0_f32;
+    let y = h - 11.0;
+
+    if pattern > 1 {
+        let bits = 16 - pattern.leading_zeros() as usize;
+        for i in (0..bits.saturating_sub(1)).rev().take(6) {
+            let is_hold = ((pattern >> i) & 1) != 0;
+            if is_hold {
+                push_hex_h(&mut b, x + 6.0, y, 12.0, 3.6, 0.10);
+                x += 16.0;
+            } else {
+                push_oct_dot(&mut b, x + 2.2, y, 2.3);
+                x += 8.0;
+            }
+        }
+    }
+
+    // Live in-progress symbol while actively held (state 1 = stretching dash toward hold!)
+    if state == 1 {
+        let stretch = 4.5 + (1.0 - progress.clamp(0.0, 1.0)) * 10.0;
+        push_hex_h(&mut b, x + stretch * 0.5, y, stretch, 3.6, 0.10);
+    } else if state == 2 || state == 4 {
+        if pattern <= 1 {
+            push_hex_h(&mut b, x + 7.0, y, 14.0, 4.0, 0.10);
+        }
+    }
+
+    let path = b.build();
+    frame.stroke(
+        &path,
+        canvas::Stroke::default()
+            .with_color(warm_glow)
+            .with_width(3.4),
+    );
+    frame.fill(&path, warm_core);
+}
+
 impl canvas::Program<MiniMessage> for MiniCanvas {
     type State = ();
 
@@ -591,6 +666,9 @@ impl canvas::Program<MiniMessage> for MiniCanvas {
                 dp_color,
                 s.anim_time,
             );
+            if s.morse_state != 0 {
+                draw_morse_hud(&mut frame, w, h, s.morse_state, s.morse_pattern, s.morse_progress);
+            }
         }
 
         // Barely-there 1px glass edge (brightens softly only on hover)

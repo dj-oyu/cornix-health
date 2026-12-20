@@ -172,6 +172,7 @@ impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCOD
                 // Process the key event
                 self.process_inner(event).await
             };
+            self.sync_telemetry_morse();
         }
     }
 }
@@ -1907,6 +1908,39 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             }
         } else {
             error!("Macro not found");
+        }
+    }
+
+    fn sync_telemetry_morse(&self) {
+        let now = Instant::now();
+        let best = self
+            .held_buffer
+            .keys
+            .iter()
+            .rev()
+            .find(|k| k.action.is_morse());
+
+        if let Some(k) = best {
+            let index = match k.action {
+                KeyAction::Morse(idx) => idx,
+                _ => 0xFF,
+            };
+            let (state_u8, pattern_u16) = match k.state {
+                KeyState::Pressed(p) => (1u8, p.to_u16()),
+                KeyState::Holding(p) => (2u8, p.to_u16()),
+                KeyState::Released(p) => (3u8, p.to_u16()),
+                KeyState::ProcessedButReleaseNotReportedYet(_) => (4u8, 1u16),
+                KeyState::WaitingCombo => (0u8, 1u16),
+            };
+            let rem_ms = k.timeout_time.saturating_duration_since(now).as_millis().min(u16::MAX as u64) as u16;
+            let total_ms = k
+                .timeout_time
+                .saturating_duration_since(k.press_time)
+                .as_millis()
+                .min(u16::MAX as u64) as u16;
+            crate::telemetry::update_morse(state_u8, index, pattern_u16, rem_ms, total_ms);
+        } else {
+            crate::telemetry::update_morse(0, 0xFF, 1, 0, 0);
         }
     }
 

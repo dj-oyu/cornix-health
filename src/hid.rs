@@ -52,6 +52,14 @@ pub struct TelemetrySnapshot {
     pub central_delay_ms: u8,
     pub led_brightness: u8,
     pub led_flags: u8,
+    /// 0 = idle, 1 = Pressed, 2 = Holding, 3 = Released (gap wait), 4 = Executed (held)
+    pub morse_state: u8,
+    /// TD(0..31), or 0xFF for generic TapHold
+    pub morse_index: u8,
+    /// Raw RMK MorsePattern (0b1 = empty, then 0=Tap, 1=Hold shifted left)
+    pub morse_pattern: u16,
+    pub morse_rem_ms: u16,
+    pub morse_total_ms: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -330,5 +338,18 @@ fn parse_packet(raw: &[u8]) -> Option<TelemetrySnapshot> {
         central_delay_ms: data.get(22).copied().unwrap_or(0),
         led_brightness: data.get(23).copied().unwrap_or(50),
         led_flags: data.get(24).copied().unwrap_or(0x07),
+        morse_state: data.get(25).copied().unwrap_or(0),
+        morse_index: data.get(26).copied().unwrap_or(0xFF),
+        morse_pattern: if data.len() >= 29 {
+            u16::from_le_bytes([data[27], data[28]])
+        } else {
+            1
+        },
+        morse_rem_ms: if data.len() >= 31 {
+            u16::from_le_bytes([data[29], data[30]])
+        } else {
+            0
+        },
+        morse_total_ms: (data.get(31).copied().unwrap_or(0) as u16) * 2,
     })
 }
