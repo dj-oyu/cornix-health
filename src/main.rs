@@ -169,7 +169,7 @@ enum Message {
 impl App {
     fn main_window_settings(editing_layers: bool) -> window::Settings {
         window::Settings {
-            size: Size::new(455.0, if editing_layers { 875.0 } else { 695.0 }),
+            size: Size::new(455.0, if editing_layers { 895.0 } else { 715.0 }),
             exit_on_close_request: false,
             icon: icon::window_icon(),
             ..Default::default()
@@ -404,7 +404,7 @@ impl App {
             Message::ToggleEditLayers => {
                 self.editing_layers = !self.editing_layers;
                 if let Some(id) = self.main_window {
-                    let h = if self.editing_layers { 875.0 } else { 695.0 };
+                    let h = if self.editing_layers { 895.0 } else { 715.0 };
                     window::resize(id, Size::new(455.0, h))
                 } else {
                     Task::none()
@@ -660,7 +660,7 @@ impl App {
         // Header
         let mode_subtitle = if let Some(snap) = t {
             format!(
-                "カスタムFW v{} 接続中 / リアルタイム Push ({})",
+                "カスタムFW 接続中 (proto v{}) / リアルタイム Push ({})",
                 snap.protocol_version, s.last_checked_at
             )
         } else {
@@ -859,7 +859,7 @@ impl App {
                 .align_y(Alignment::Center),
             );
             layer_items = layer_items.push(pills);
-            if snap.morse_state != 0 {
+            let td_slot = if snap.morse_state != 0 {
                 let td_name = if snap.morse_index == 0xFF {
                     "TapHold".to_string()
                 } else {
@@ -875,15 +875,58 @@ impl App {
                 let pat = format_morse_symbols(snap.morse_pattern);
                 let elapsed_ms = self.telemetry_at.elapsed().as_millis() as u64;
                 let rem = (snap.morse_rem_ms as u64).saturating_sub(elapsed_ms);
+                let denom = (snap.morse_total_ms as f32)
+                    .max(snap.morse_rem_ms as f32)
+                    .max(1.0);
+                let bar_val = if snap.morse_state == 1 || snap.morse_state == 3 {
+                    ((rem as f32) / denom * 100.0).clamp(0.0, 100.0)
+                } else {
+                    100.0
+                };
                 let detail = if snap.morse_state == 1 || snap.morse_state == 3 {
                     format!("{td_name}  {pat}  {state_label} ({rem}ms)")
                 } else {
                     format!("{td_name}  {pat}  {state_label}")
                 };
-                layer_items = layer_items.push(
-                    text(detail).size(11).color(Color::from_rgb(1.0, 0.78, 0.28)),
-                );
-            }
+                row![
+                    text(detail)
+                        .size(11)
+                        .color(Color::from_rgb(1.0, 0.78, 0.28)),
+                    space::horizontal(),
+                    container(
+                        progress_bar(0.0..=100.0, bar_val)
+                            .girth(4)
+                            .style(|_theme: &Theme| progress_bar::Style {
+                                background: Background::Color(COLOR_PILL_OFF),
+                                bar: Background::Color(Color::from_rgb(1.0, 0.68, 0.18)),
+                                border: Border::default().rounded(2),
+                            }),
+                    )
+                    .width(96),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            } else {
+                row![
+                    text("TD  ―")
+                        .size(11)
+                        .color(Color::from_rgba(0.58, 0.63, 0.74, 0.45)),
+                    space::horizontal(),
+                    container(
+                        progress_bar(0.0..=100.0, 0.0)
+                            .girth(4)
+                            .style(|_theme: &Theme| progress_bar::Style {
+                                background: Background::Color(COLOR_PILL_OFF),
+                                bar: Background::Color(COLOR_MUTED),
+                                border: Border::default().rounded(2),
+                            }),
+                    )
+                    .width(96),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            };
+            layer_items = layer_items.push(container(td_slot).height(18).center_y(18));
         } else {
             layer_items = layer_items.push(
                 row![
