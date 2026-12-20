@@ -4,6 +4,7 @@ mod config;
 mod cornix;
 mod hid;
 mod icon;
+mod mini;
 mod notify;
 mod tray;
 
@@ -12,10 +13,11 @@ use cornix::CornixStatus;
 use hid::{HidClient, HidCommand, HidEvent, TelemetrySnapshot, LED_FLAG_BT, LED_FLAG_MOD, LED_FLAG_USB};
 use iced::time::{self, Duration};
 use iced::widget::{button, column, container, progress_bar, row, slider, space, text, text_input};
-use iced::window::{self, Mode};
+use iced::window::{self, Level};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Task, Theme,
 };
+use mini::{MiniMessage, MiniState};
 use std::time::Instant;
 use tray::{TrayAction, TrayController};
 
@@ -91,22 +93,16 @@ fn main() -> iced::Result {
     }
 
     let start_visible = args.iter().any(|a| a == "--show");
+    let start_mini = args.iter().any(|a| a == "--mini");
 
-    iced::application(
-        move || App::new(start_visible),
+    iced::daemon(
+        move || App::new(start_visible, start_mini),
         App::update,
         App::view,
     )
-    .title("Cornix Health")
+    .title(App::title)
     .theme(Theme::TokyoNight)
     .default_font(Font::with_name("Yu Gothic UI"))
-    .window(window::Settings {
-        size: Size::new(455.0, 695.0),
-        visible: start_visible,
-        exit_on_close_request: false,
-        icon: icon::window_icon(),
-        ..Default::default()
-    })
     .subscription(App::subscription)
     .run()
 }
@@ -124,8 +120,9 @@ struct App {
     right_low_alerted: bool,
     tray: Option<TrayController>,
     tray_error: Option<String>,
-    window_visible: bool,
-    window_id: Option<window::Id>,
+    main_window: Option<window::Id>,
+    mini_window: Option<window::Id>,
+    mini_hovered: bool,
     last_refresh: Instant,
 }
 
@@ -133,9 +130,12 @@ struct App {
 enum Message {
     Tick,
     Refresh,
-    WindowIdResolved(Option<window::Id>),
+    WindowOpened,
+    WindowClosed(window::Id),
     CloseRequested(window::Id),
     ToggleWindow,
+    ToggleMini,
+    Mini(MiniMessage),
     SetOutputMode(u8),
     SwitchBtProfile(u8),
     EditBtName(usize, String),
@@ -152,7 +152,36 @@ enum Message {
 }
 
 impl App {
-    fn new(start_visible: bool) -> (Self, Task<Message>) {
+    fn main_window_settings(editing_layers: bool) -> window::Settings {
+        window::Settings {
+            size: Size::new(455.0, if editing_layers { 875.0 } else { 695.0 }),
+            exit_on_close_request: false,
+            icon: icon::window_icon(),
+            ..Default::default()
+        }
+    }
+
+    fn mini_window_settings() -> window::Settings {
+        window::Settings {
+            size: Size::new(mini::MINI_WIDTH, mini::MINI_HEIGHT),
+            decorations: false,
+            resizable: false,
+            level: Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            icon: icon::window_icon(),
+            ..Default::default()
+        }
+    }
+
+    fn title(&self, id: window::Id) -> String {
+        if self.mini_window == Some(id) {
+            "Cornix Mini".to_string()
+        } else {
+            "Cornix Health".to_string()
+        }
+    }
+
+    fn new(start_visible: bool, start_mini: bool) -> (Self, Task<Message>) {
         let status = cornix::read_status();
         let config = AppConfig::load();
         let hid_client = HidClient::spawn();
@@ -160,6 +189,22 @@ impl App {
             Ok(t) => (Some(t), None),
             Err(e) => (None, Some(e)),
         };
+
+        let mut tasks = Vec::new();
+        let mut main_window = None;
+        let mut mini_window = None;
+
+        if start_visible {
+            let (id, task) = window::open(Self::main_window_settings(false));
+            main_window = Some(id);
+            tasks.push(task.map(|_| Message::WindowOpened));
+        }
+
+        if start_mini {
+            let (id, task) = window::open(Self::mini_window_settings());
+            mini_window = Some(id);
+            tasks.push(task.map(|_| Message::WindowOpened));
+        }
 
         let app = Self {
             status,
@@ -174,12 +219,13 @@ impl App {
             right_low_alerted: false,
             tray,
             tray_error,
-            window_visible: start_visible,
-            window_id: None,
+            main_window,
+            mini_window,
+            mini_hovered: false,
             last_refresh: Instant::now(),
         };
 
-        (app, window::oldest().map(Message::WindowIdResolved))
+        (app, Task::batch(tasks))
     }
 
     fn save_config(&mut self, ok_msg: &str) {
@@ -243,27 +289,80 @@ impl App {
         }
     }
 
-    fn hide_window(&mut self, id: window::Id) -> Task<Message> {
-        self.window_visible = false;
-        window::set_mode(id, Mode::Hidden)
+    fn open_main_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window {
+            window::gain_focus(id)
+        } else {
+            self.refresh_now();
+            let (id, task) = window::open(Self::main_window_settings(self.editing_layers));
+            self.main_window = Some(id);
+            task.map(|_| Message::WindowOpened)
+        }
     }
 
-    fn show_window(&mut self, id: window::Id) -> Task<Message> {
-        self.window_visible = true;
-        self.refresh_now();
-        Task::batch([window::set_mode(id, Mode::Windowed), window::gain_focus(id)])
+    fn open_mini_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.mini_window {
+            window::gain_focus(id)
+        } else {
+            self.mini_hovered = false;
+            let (id, task) = window::open(Self::mini_window_settings());
+            self.mini_window = Some(id);
+            task.map(|_| Message::WindowOpened)
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::WindowIdResolved(id) => {
-                self.window_id = id;
+            Message::WindowOpened => Task::none(),
+            Message::WindowClosed(id) => {
+                if self.main_window == Some(id) {
+                    self.main_window = None;
+                }
+                if self.mini_window == Some(id) {
+                    self.mini_window = None;
+                    self.mini_hovered = false;
+                }
                 Task::none()
             }
             Message::Refresh => {
                 self.refresh_now();
                 Task::none()
             }
+            Message::Mini(mini_msg) => match mini_msg {
+                MiniMessage::HoverChanged(h) => {
+                    self.mini_hovered = h;
+                    Task::none()
+                }
+                MiniMessage::DragStart => {
+                    if let Some(id) = self.mini_window {
+                        window::drag(id)
+                    } else {
+                        Task::none()
+                    }
+                }
+                MiniMessage::SetOutputUsb => {
+                    self.hid_error = None;
+                    self.hid_client.send(HidCommand::SetConnectionType(0));
+                    Task::none()
+                }
+                MiniMessage::SwitchBt(profile) => {
+                    self.hid_error = None;
+                    self.hid_client.send(HidCommand::SetBleProfile {
+                        profile,
+                        switch_to_ble: true,
+                    });
+                    Task::none()
+                }
+                MiniMessage::OpenFull => self.open_main_window(),
+                MiniMessage::CloseMini => {
+                    if let Some(id) = self.mini_window.take() {
+                        self.mini_hovered = false;
+                        window::close(id)
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
             Message::SetOutputMode(mode) => {
                 self.hid_error = None;
                 self.hid_client.send(HidCommand::SetConnectionType(mode));
@@ -287,8 +386,7 @@ impl App {
             }
             Message::ToggleEditLayers => {
                 self.editing_layers = !self.editing_layers;
-                let id = self.window_id;
-                if let Some(id) = id {
+                if let Some(id) = self.main_window {
                     let h = if self.editing_layers { 875.0 } else { 695.0 };
                     window::resize(id, Size::new(455.0, h))
                 } else {
@@ -427,6 +525,7 @@ impl App {
                 for action in actions {
                     match action {
                         TrayAction::ToggleWindow => tasks.push(self.update(Message::ToggleWindow)),
+                        TrayAction::ToggleMini => tasks.push(self.update(Message::ToggleMini)),
                         TrayAction::Refresh => self.refresh_now(),
                         TrayAction::SetOutputUsb => {
                             self.hid_error = None;
@@ -445,31 +544,33 @@ impl App {
                 Task::batch(tasks)
             }
             Message::CloseRequested(id) => {
-                self.window_id = Some(id);
-                if self.tray.is_some() {
-                    self.hide_window(id)
-                } else {
-                    window::close(id)
+                if self.main_window == Some(id) {
+                    self.main_window = None;
                 }
+                if self.mini_window == Some(id) {
+                    self.mini_window = None;
+                    self.mini_hovered = false;
+                }
+                window::close(id)
             }
             Message::ToggleWindow => {
-                if let Some(id) = self.window_id {
-                    if self.window_visible {
-                        self.hide_window(id)
-                    } else {
-                        self.show_window(id)
-                    }
+                if let Some(id) = self.main_window.take() {
+                    window::close(id)
                 } else {
-                    window::oldest().map(Message::WindowIdResolved)
+                    self.open_main_window()
+                }
+            }
+            Message::ToggleMini => {
+                if let Some(id) = self.mini_window.take() {
+                    self.mini_hovered = false;
+                    window::close(id)
+                } else {
+                    self.open_mini_window()
                 }
             }
             Message::Quit => {
                 self.tray = None;
-                if let Some(id) = self.window_id {
-                    window::close(id)
-                } else {
-                    iced::exit()
-                }
+                iced::exit()
             }
         }
     }
@@ -478,10 +579,42 @@ impl App {
         Subscription::batch([
             time::every(Duration::from_millis(UI_TICK_MS)).map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
+            window::close_events().map(Message::WindowClosed),
         ])
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if self.mini_window == Some(id) {
+            let t = self.telemetry.as_ref();
+            let active_layer = t.map(|s| s.active_layer);
+            let layer_accent = active_layer
+                .map(|l| layer_palette_color(self.config.layer_colors.get(l as usize).copied().unwrap_or(0)))
+                .unwrap_or(COLOR_MUTED);
+            let left_pct = t
+                .and_then(|s| s.left_bat_pct)
+                .or_else(|| self.status.battery_percent);
+            let right_pct = t.and_then(|s| s.right_bat_pct);
+            let layer_name = active_layer
+                .map(|l| self.config.layer_display_name(l))
+                .unwrap_or_else(|| "--".to_string());
+
+            let state = MiniState {
+                active_layer,
+                left_pct,
+                right_pct,
+                conn_mode: t.map(|s| s.conn_mode),
+                active_bt: t.map(|s| s.active_ble_profile),
+                can_switch: self.hid_connected || self.status.ble_connected,
+                layer_accent,
+                hovered: self.mini_hovered,
+            };
+            return mini::view(state, layer_name).map(Message::Mini);
+        }
+
+        self.view_main()
+    }
+
+    fn view_main(&self) -> Element<'_, Message> {
         let s = &self.status;
         let t = self.telemetry.as_ref();
 
@@ -508,8 +641,10 @@ impl App {
             ]
             .spacing(2),
             space::horizontal(),
+            button(text("Mini").size(12)).on_press(Message::ToggleMini),
             button(text("更新").size(12)).on_press(Message::Refresh),
         ]
+        .spacing(6)
         .align_y(Alignment::Center);
 
         // Connection row

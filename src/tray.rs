@@ -10,6 +10,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleWindow,
+    ToggleMini,
     Refresh,
     SetOutputUsb,
     SwitchBtProfile(u8),
@@ -27,6 +28,7 @@ enum IconTone {
 pub struct TrayController {
     tray: TrayIcon,
     id_toggle: MenuId,
+    id_mini: MenuId,
     id_refresh: MenuId,
     item_usb: CheckMenuItem,
     id_usb: MenuId,
@@ -47,7 +49,8 @@ impl TrayController {
         config: &AppConfig,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_toggle = MenuItem::new("表示 / 隠す", true, None);
+        let item_toggle = MenuItem::new("メイン表示 / 隠す", true, None);
+        let item_mini = MenuItem::new("ミニ UI 表示 / 隠す", true, None);
         let item_refresh = MenuItem::new("今すぐ更新", true, None);
 
         let usb_checked = telemetry.map(|t| t.conn_mode == 0).unwrap_or(false);
@@ -66,11 +69,13 @@ impl TrayController {
         let item_quit = MenuItem::new("終了", true, None);
 
         let id_toggle = item_toggle.id().clone();
+        let id_mini = item_mini.id().clone();
         let id_refresh = item_refresh.id().clone();
         let id_usb = item_usb.id().clone();
         let id_quit = item_quit.id().clone();
 
         menu.append(&item_toggle).map_err(|e| e.to_string())?;
+        menu.append(&item_mini).map_err(|e| e.to_string())?;
         menu.append(&item_refresh).map_err(|e| e.to_string())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
@@ -97,6 +102,7 @@ impl TrayController {
         Ok(Self {
             tray,
             id_toggle,
+            id_mini,
             id_refresh,
             item_usb,
             id_usb,
@@ -170,6 +176,8 @@ impl TrayController {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.id_toggle {
                 actions.push(TrayAction::ToggleWindow);
+            } else if event.id == self.id_mini {
+                actions.push(TrayAction::ToggleMini);
             } else if event.id == self.id_refresh {
                 actions.push(TrayAction::Refresh);
             } else if event.id == self.id_usb {
