@@ -3,7 +3,7 @@ use trouble_host::prelude::*;
 use usbd_hid::descriptor::SerializedDescriptor;
 
 use crate::ble::Server;
-use crate::ble::host_service::HOST_GUI_INPUT_CHANNEL;
+use crate::ble::host_service::{HOST_GUI_INPUT_CHANNEL, HostGuiSource};
 use crate::descriptor::ViaReport;
 use crate::hid::{HidError, HidReaderTrait, HidWriterTrait};
 
@@ -28,6 +28,9 @@ pub(crate) struct VialService {
 pub(crate) struct BleVialServer<'stack, 'server, 'conn, P: PacketPool> {
     pub(crate) input_data: Characteristic<[u8; 32]>,
     pub(crate) output_data: Characteristic<[u8; 32]>,
+    app_response: Characteristic<[u8; 32]>,
+    /// Source of the request being processed
+    source: HostGuiSource,
     pub(crate) conn: &'conn GattConnection<'stack, 'server, P>,
 }
 
@@ -36,6 +39,8 @@ impl<'stack, 'server, 'conn, P: PacketPool> BleVialServer<'stack, 'server, 'conn
         Self {
             input_data: server.host_service.input_data,
             output_data: server.host_service.output_data,
+            app_response: server.app_service.response,
+            source: HostGuiSource::Vial,
             conn,
         }
     }
@@ -48,7 +53,11 @@ impl<P: PacketPool> HidWriterTrait for BleVialServer<'_, '_, '_, P> {
         let mut buf = [0u8; 32];
         let n = serialize(&mut buf, &report).map_err(|_| HidError::ReportSerializeError)?;
         debug!("Sending via report: {:?}", buf);
-        self.input_data.notify(self.conn, &buf).await.map_err(|e| {
+        let characteristic = match self.source {
+            HostGuiSource::Vial => self.input_data,
+            HostGuiSource::App => self.app_response,
+        };
+        characteristic.notify(self.conn, &buf).await.map_err(|e| {
             error!("Failed to notify via report: {:?}", e);
             HidError::BleError
         })?;
@@ -60,7 +69,8 @@ impl<P: PacketPool> HidReaderTrait for BleVialServer<'_, '_, '_, P> {
     type ReportType = ViaReport;
 
     async fn read_report(&mut self) -> Result<Self::ReportType, HidError> {
-        let v = HOST_GUI_INPUT_CHANNEL.receive().await;
+        let (source, v) = HOST_GUI_INPUT_CHANNEL.receive().await;
+        self.source = source;
         Ok(ViaReport {
             input_data: [0u8; 32],
             output_data: v,

@@ -19,7 +19,7 @@ use {
     crate::event::ControllerEvent,
 };
 
-use super::ble_server::CCCD_TABLE_SIZE;
+use super::ble_server::{CCCD_TABLE_SIZE, STORED_CCCD_NUM};
 use crate::NUM_BLE_PROFILE;
 use crate::ble::ACTIVE_PROFILE;
 use crate::channel::BLE_PROFILE_CHANNEL;
@@ -97,9 +97,9 @@ mod cccd_table_serde {
     where
         S: Serializer,
     {
-        let mut entries = [(0u16, 0u16); CCCD_TABLE_SIZE];
+        let mut entries = [(0u16, 0u16); STORED_CCCD_NUM];
         let inner = table.inner();
-        for i in 0..CCCD_TABLE_SIZE {
+        for i in 0..STORED_CCCD_NUM {
             if let Some(entry) = inner.get(i) {
                 entries[i] = (entry.0, entry.1.raw());
             }
@@ -111,9 +111,9 @@ mod cccd_table_serde {
     where
         D: Deserializer<'de>,
     {
-        let entries: [(u16, u16); CCCD_TABLE_SIZE] = serde::Deserialize::deserialize(deserializer)?;
+        let entries: [(u16, u16); STORED_CCCD_NUM] = serde::Deserialize::deserialize(deserializer)?;
         let mut cccd_values = [(0u16, CCCD::default()); CCCD_TABLE_SIZE];
-        for i in 0..CCCD_TABLE_SIZE {
+        for i in 0..STORED_CCCD_NUM {
             cccd_values[i] = (entries[i].0, entries[i].1.into());
         }
         Ok(CccdTable::new(cccd_values))

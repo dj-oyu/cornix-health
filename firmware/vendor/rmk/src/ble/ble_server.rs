@@ -5,13 +5,22 @@ use usbd_hid::descriptor::SerializedDescriptor;
 use super::battery_service::BatteryService;
 use super::device_info::DeviceConfigrmationService;
 #[cfg(feature = "host")]
-use super::host_service::HostService;
+use super::{app_service::AppService, host_service::HostService};
 use crate::channel::KEYBOARD_REPORT_CHANNEL;
 use crate::descriptor::{CompositeReport, CompositeReportType, KeyboardReport};
 use crate::hid::{HidError, HidWriterTrait, Report, RunnableHidWriter};
 
 // Used for saving the CCCD table
 pub(crate) const CCCD_TABLE_SIZE: usize = _CCCD_TABLE_SIZE;
+
+/// Number of CCCDs saved with a bond.
+///
+/// The app service is left out, which keeps bonds saved by older firmware readable. The app
+/// subscribes again on every connection.
+#[cfg(feature = "host")]
+pub(crate) const STORED_CCCD_NUM: usize = CCCD_TABLE_SIZE - super::app_service::APP_SERVICE_CCCD_NUM;
+#[cfg(not(feature = "host"))]
+pub(crate) const STORED_CCCD_NUM: usize = CCCD_TABLE_SIZE;
 
 // GATT Server definition
 // NOTE: ideally we would conditionally add the `via_service` member, based on the
@@ -27,6 +36,8 @@ pub(crate) struct Server {
     pub(crate) host_service: HostService,
     pub(crate) composite_service: CompositeService,
     pub(crate) device_config_service: DeviceConfigrmationService,
+    // Must stay last: bonded hosts cache attribute handles, and the stored CCCD table omits it
+    pub(crate) app_service: AppService,
 }
 
 #[cfg(not(feature = "host"))]

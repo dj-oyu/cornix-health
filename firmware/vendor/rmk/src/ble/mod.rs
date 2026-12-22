@@ -41,7 +41,7 @@ use {
 };
 
 use crate::ble::battery_service::BleBatteryServer;
-use crate::ble::ble_server::{BleHidServer, Server};
+use crate::ble::ble_server::{BleHidServer, STORED_CCCD_NUM, Server};
 use crate::ble::device_info::{PnPID, VidSource};
 use crate::ble::led::BleLedReader;
 use crate::ble::profile::{ProfileInfo, ProfileManager, UPDATED_CCCD_TABLE, UPDATED_PROFILE};
@@ -54,6 +54,8 @@ use crate::state::{ConnectionState, ConnectionType};
 #[cfg(feature = "usb_log")]
 use crate::usb::add_usb_logger;
 use crate::{CONNECTION_STATE, run_keyboard};
+#[cfg(feature = "host")]
+pub(crate) mod app_service;
 pub(crate) mod battery_service;
 pub(crate) mod ble_server;
 pub(crate) mod device_info;
@@ -566,6 +568,8 @@ async fn gatt_events_task(server: &Server<'_>, conn: &GattConnection<'_, '_, Def
     let input_host = server.host_service.input_data;
     #[cfg(feature = "host")]
     let host_control_point = server.host_service.hid_control_point;
+    #[cfg(feature = "host")]
+    let app_request = server.app_service.request;
     let battery_level = server.battery_service.level;
     let mouse = server.composite_service.mouse_report;
     let media = server.composite_service.media_report;
@@ -660,12 +664,24 @@ async fn gatt_events_task(server: &Server<'_>, conn: &GattConnection<'_, '_, Def
                             if event.handle() == output_host.handle {
                                 debug!("Got host packet: {:?}", event.data());
                                 if event.data().len() == 32 {
-                                    use crate::ble::host_service::HOST_GUI_INPUT_CHANNEL;
+                                    use crate::ble::host_service::{HOST_GUI_INPUT_CHANNEL, HostGuiSource};
 
                                     let data = unsafe { *(event.data().as_ptr() as *const [u8; 32]) };
-                                    HOST_GUI_INPUT_CHANNEL.send(data).await;
+                                    HOST_GUI_INPUT_CHANNEL.send((HostGuiSource::Vial, data)).await;
                                 } else {
                                     warn!("Wrong host packet data: {:?}", event.data());
+                                }
+                            } else if event.handle() == app_request.handle {
+                                use crate::ble::host_service::{HOST_GUI_INPUT_CHANNEL, HostGuiSource};
+
+                                if !conn.raw().security_level()?.encrypted() {
+                                    // Rejected below
+                                } else if let Ok(data) = <[u8; 32]>::try_from(event.data())
+                                    && crate::telemetry::is_app_command_allowed(&data)
+                                {
+                                    HOST_GUI_INPUT_CHANNEL.send((HostGuiSource::App, data)).await;
+                                } else {
+                                    warn!("Refused app packet: {:?}", event.data());
                                 }
                             } else if event.handle() == input_host.cccd_handle.expect("No CCCD for input host") {
                                 // CCCD write event
@@ -951,17 +967,33 @@ async fn run_ble_keyboard<
         && bond_info.info.identity.match_identity(&conn.raw().peer_identity())
     {
         info!("Loading CCCD table from storage: {:?}", bond_info.cccd_table);
-        server.set_cccd_table(conn.raw(), bond_info.cccd_table.clone());
+        // The stored table has no entries for the app service. Take its handles from the server's own
+        // table, otherwise the app could not subscribe.
+        let mut entries = *bond_info.cccd_table.inner();
+        if let Some(current) = server.get_cccd_table(conn.raw()) {
+            for (entry, (handle, _)) in entries.iter_mut().zip(current.inner()).skip(STORED_CCCD_NUM) {
+                *entry = (*handle, CCCD::default());
+            }
+        }
+        server.set_cccd_table(conn.raw(), CccdTable::new(entries));
     }
 
     // Use 2M Phy
     update_ble_phy(stack, conn.raw()).await;
 
+    #[cfg(feature = "host")]
+    let push_task = join(
+        ble_battery_server.run(),
+        crate::ble::app_service::run_app_telemetry(server, conn),
+    );
+    #[cfg(not(feature = "host"))]
+    let push_task = ble_battery_server.run();
+
     let communication_task = async {
         if let Either3::First(e) = select3(
             gatt_events_task(server, conn),
             set_conn_params(stack, conn),
-            ble_battery_server.run(),
+            push_task,
         )
         .await
         {
