@@ -18,6 +18,7 @@ use {
 
 use crate::ble::{SLEEPING_STATE, update_ble_phy, update_conn_params};
 use crate::channel::FLASH_CHANNEL;
+use crate::event::Event;
 #[cfg(feature = "storage")]
 use crate::split::ble::PeerAddress;
 use crate::split::driver::{PeripheralManager, SplitDriverError, SplitReader, SplitWriter};
@@ -299,6 +300,34 @@ fn defaul_central_conn_param() -> ConnectParams {
     }
 }
 
+/// Idle split link while the keyboard is still in use by a connected host.
+/// The peripheral may still send a key at any 20ms event; it only skips listening for up to 500ms,
+/// so the return to the active parameters stays well under a second.
+fn light_sleep_conn_param() -> ConnectParams {
+    ConnectParams {
+        min_connection_interval: Duration::from_millis(20),
+        max_connection_interval: Duration::from_millis(20),
+        max_latency: 24, // 500ms
+        supervision_timeout: Duration::from_secs(6),
+        ..Default::default()
+    }
+}
+
+/// Idle split link while no host is using the keyboard (not connected, or suspended).
+fn deep_sleep_conn_param() -> ConnectParams {
+    ConnectParams {
+        min_connection_interval: Duration::from_millis(100),
+        max_connection_interval: Duration::from_millis(100),
+        max_latency: 4, // 500ms
+        supervision_timeout: Duration::from_secs(6),
+        ..Default::default()
+    }
+}
+
+/// Upper bound for the active parameters to take effect after a wake-up
+/// (peripheral latency plus the link layer's update instant, in the deep sleep case).
+const WAKE_SETTLE_MS: u64 = 1500;
+
 async fn run_central_manager_task<
     'a,
     C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
@@ -449,6 +478,9 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
                 debug!("Key activity detected from peripheral");
                 update_activity_time();
             }
+            // Periodic battery/charging reports are not user activity. Counting them would
+            // restart the sleep timer every ADC poll and keep the split link awake forever.
+            SplitMessage::Event(Event::Battery(_) | Event::ChargingState(_)) => {}
             SplitMessage::Event(_) => {
                 debug!("Event activity detected from peripheral");
                 update_activity_time();
@@ -533,69 +565,60 @@ async fn sleep_manager_task<
     #[cfg(feature = "controller")]
     let mut controller_pub = unwrap!(CONTROLLER_CHANNEL.publisher());
 
+    // Every (re)connection starts with the active parameters, whatever the previous link was doing.
+    SLEEPING_STATE.store(false, Ordering::Release);
+    crate::telemetry::set_split_link_slow(false);
+
+    let mut deep = false;
     loop {
         if !SLEEPING_STATE.load(Ordering::Acquire) {
             // Wait for timeout or activity (false signal means activity/wakeup)
-            match select(
+            deep = match select(
                 Timer::after_secs(SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS.into()),
                 CENTRAL_SLEEP.wait(),
             )
             .await
             {
-                Either::First(_) => {
-                    // Timeout: enter sleep mode
-                }
-                Either::Second(signal_value) => {
-                    // Received signal - if false, it means activity detected
-                    if !signal_value {
-                        debug!("Activity detected, resetting sleep timeout");
-                        continue;
-                    }
-                    // True, enter sleep mode
-                }
-            }
-
-            // Timeout or received true from CENTRAL_SLEEP signal, enter sleep mode
-            info!("Entering sleep mode");
-
-            // Connection parameters are different when central is broadcasting and connected to host
-            let conn_params = if CONNECTION_STATE.load(Ordering::Acquire) {
-                // Connected, the connection interval is 20ms
-                ConnectParams {
-                    min_connection_interval: Duration::from_millis(20),
-                    max_connection_interval: Duration::from_millis(20),
-                    max_latency: 200, // 4s
-                    supervision_timeout: Duration::from_secs(9),
-                    ..Default::default()
-                }
-            } else {
-                // Advertising ,the connection interval can be longer
-                ConnectParams {
-                    min_connection_interval: Duration::from_millis(200),
-                    max_connection_interval: Duration::from_millis(200),
-                    max_latency: 25, // 5s
-                    supervision_timeout: Duration::from_secs(11),
-                    ..Default::default()
+                // Idle timeout: sleep lightly as long as a host may be in use
+                Either::First(_) => !CONNECTION_STATE.load(Ordering::Acquire),
+                // Host suspended or advertising timed out
+                Either::Second(true) => true,
+                Either::Second(false) => {
+                    debug!("Activity detected, resetting sleep timeout");
+                    continue;
                 }
             };
 
-            // Update connection parameters
+            info!("Entering sleep mode, deep: {}", deep);
+            let conn_params = if deep {
+                deep_sleep_conn_param()
+            } else {
+                light_sleep_conn_param()
+            };
+
+            crate::telemetry::set_split_link_slow(true);
             update_conn_params(stack, conn, &conn_params).await;
             SLEEPING_STATE.store(true, Ordering::Release);
             #[cfg(feature = "controller")]
             send_controller_event(&mut controller_pub, ControllerEvent::Sleep(true));
-        } else {
-            // Wait for activity to wake up (false signal means activity/wakeup)
-            let signal_value = CENTRAL_SLEEP.wait().await;
-            if !signal_value {
-                info!("Waking up from sleep mode due to activity");
-                SLEEPING_STATE.store(false, Ordering::Release);
-                #[cfg(feature = "controller")]
-                send_controller_event(&mut controller_pub, ControllerEvent::Sleep(false));
-
-                // Restore normal connection parameters
-                update_conn_params(stack, conn, &defaul_central_conn_param()).await;
+        } else if CENTRAL_SLEEP.wait().await {
+            // Already asleep, but the host is gone now: slow the link down further
+            if !deep {
+                info!("Entering deep sleep mode");
+                deep = true;
+                update_conn_params(stack, conn, &deep_sleep_conn_param()).await;
             }
+        } else {
+            info!("Waking up from sleep mode due to activity");
+            SLEEPING_STATE.store(false, Ordering::Release);
+            #[cfg(feature = "controller")]
+            send_controller_event(&mut controller_pub, ControllerEvent::Sleep(false));
+
+            // Restore normal connection parameters
+            update_conn_params(stack, conn, &defaul_central_conn_param()).await;
+            // Keep the wider left/right de-skew until the faster interval is really in effect
+            Timer::after_millis(WAKE_SETTLE_MS).await;
+            crate::telemetry::set_split_link_slow(false);
         }
     }
 }

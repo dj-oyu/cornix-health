@@ -9,7 +9,10 @@
 //! 1. BT profile switch (2.5s): 4-LED slot bar (selected slot bright cyan, other 3 dim suspend blue)
 //! 2. USB connected     (2.0s): subtle emerald-cyan pulse across all 4 LEDs
 //! 3. Live modifiers          : LED0=Shift (amber), LED1=Ctrl (red), LED2=Alt (green), LED3=GUI (purple)
-//! 4. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 1.0s idle.
+//! 4. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 2.0s idle.
+//!
+//! WS2812 chips draw current even when dark, so on battery the rail is powered only while an LED is
+//! lit (plus the 2.0s tail). Pre-waking it on every key press happens only on USB power.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
@@ -32,7 +35,7 @@ const REVERSE_RIGHT_ORDER: bool = false;
 
 const BT_SHOW_MS: u64 = 2500;
 const USB_SHOW_MS: u64 = 2000;
-const POWER_OFF_IDLE_MS: u64 = 15_000;
+const POWER_OFF_IDLE_MS: u64 = 2_000;
 const POWER_UP_SETTLE_MS: u64 = 5;
 
 // Colors (kept tasteful & battery-friendly on WS2812B: max ~32/255)
@@ -68,8 +71,16 @@ static LOCAL_LED1: AtomicU32 = AtomicU32::new(0);
 static LOCAL_LED_SIGNAL: Signal<RawMutex, ()> = Signal::new();
 static PREWAKE_RAIL: AtomicBool = AtomicBool::new(false);
 
+/// Wake the LED driver so it re-checks whether the rail may stay on (USB plugged/unplugged).
+pub(crate) fn notify_power_source_changed() {
+    LOCAL_LED_SIGNAL.signal(());
+}
+
 pub(crate) fn prewake_rail() {
-    if (LED_FLAGS.load(Ordering::Acquire) & LED_FLAG_MOD) != 0 && LED_BRIGHTNESS.load(Ordering::Acquire) > 0 {
+    if crate::telemetry::is_usb_configured()
+        && (LED_FLAGS.load(Ordering::Acquire) & LED_FLAG_MOD) != 0
+        && LED_BRIGHTNESS.load(Ordering::Acquire) > 0
+    {
         PREWAKE_RAIL.store(true, Ordering::Release);
         LOCAL_LED_SIGNAL.signal(());
     }
@@ -283,7 +294,6 @@ pub(crate) async fn run_led_driver(is_left: bool) {
 
         let mut rail_on = false;
         let mut last_sent: [[u8; 3]; 2] = [[0; 3]; 2];
-        let mut pending_off = false;
 
         // Start with power rail cleanly OFF
         set_gpio_low_output(power_pin);
@@ -296,7 +306,6 @@ pub(crate) async fn run_led_driver(is_left: bool) {
             let all_off = c0 == COLOR_OFF && c1 == COLOR_OFF;
 
             if !all_off {
-                pending_off = false;
                 if !rail_on {
                     set_gpio_high_output(power_pin);
                     rail_on = true;
@@ -313,14 +322,12 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                     last_sent = target;
                 }
                 LOCAL_LED_SIGNAL.wait().await;
-            } else if PREWAKE_RAIL.swap(false, Ordering::AcqRel) {
-                // Warm up the WS2812 power rail during debounce/de-skew so modifier LEDs light instantly
-                if !rail_on {
-                    set_gpio_high_output(power_pin);
-                    rail_on = true;
-                    last_sent = [COLOR_OFF, COLOR_OFF];
-                }
-                pending_off = true;
+            } else if PREWAKE_RAIL.swap(false, Ordering::AcqRel) && !rail_on {
+                // Warm up the WS2812 power rail during debounce/de-skew so modifier LEDs light instantly.
+                // With the rail already on, fall through instead: lit LEDs still need their OFF frame.
+                set_gpio_high_output(power_pin);
+                rail_on = true;
+                last_sent = [COLOR_OFF, COLOR_OFF];
                 match select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(POWER_OFF_IDLE_MS)).await {
                     Either::First(()) => continue,
                     Either::Second(()) => {
@@ -329,7 +336,6 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                             set_gpio_low_output(data_pin);
                             set_gpio_low_output(power_pin);
                             rail_on = false;
-                            pending_off = false;
                         }
                     }
                 }
@@ -337,7 +343,6 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                 if last_sent != [COLOR_OFF, COLOR_OFF] {
                     send_ws2812_spim3(data_pin, [COLOR_OFF, COLOR_OFF]);
                     last_sent = [COLOR_OFF, COLOR_OFF];
-                    pending_off = true;
                     // Send one confirmation OFF frame after 120ms to clear any latched WS2812 glitch
                     if matches!(
                         select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(120)).await,
@@ -353,27 +358,22 @@ pub(crate) async fn run_led_driver(is_left: bool) {
                         continue;
                     }
                 }
-                if pending_off {
-                    // On USB, keep the left LED rail energized so modifier LEDs always respond in 0ms
-                    if is_left && crate::telemetry::is_usb_configured() {
-                        LOCAL_LED_SIGNAL.wait().await;
-                        continue;
-                    }
-                    match select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(POWER_OFF_IDLE_MS)).await {
-                        Either::First(()) => continue,
-                        Either::Second(()) => {
-                            if !(is_left && crate::telemetry::is_usb_configured()) {
-                                // Cut EXT_POWER rail completely after idle timeout
-                                disable_spim3();
-                                set_gpio_low_output(data_pin);
-                                set_gpio_low_output(power_pin);
-                                rail_on = false;
-                                pending_off = false;
-                            }
+                // On USB, keep the left LED rail energized so modifier LEDs always respond in 0ms
+                if is_left && crate::telemetry::is_usb_configured() {
+                    LOCAL_LED_SIGNAL.wait().await;
+                    continue;
+                }
+                match select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(POWER_OFF_IDLE_MS)).await {
+                    Either::First(()) => continue,
+                    Either::Second(()) => {
+                        if !(is_left && crate::telemetry::is_usb_configured()) {
+                            // Cut EXT_POWER rail completely after idle timeout
+                            disable_spim3();
+                            set_gpio_low_output(data_pin);
+                            set_gpio_low_output(power_pin);
+                            rail_on = false;
                         }
                     }
-                } else {
-                    LOCAL_LED_SIGNAL.wait().await;
                 }
             } else {
                 LOCAL_LED_SIGNAL.wait().await;
