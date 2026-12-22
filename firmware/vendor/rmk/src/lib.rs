@@ -84,6 +84,7 @@ pub mod hid;
 #[cfg(feature = "host")]
 pub mod host;
 pub mod input_device;
+pub(crate) mod key_timing;
 pub mod keyboard;
 pub mod keyboard_macros;
 pub mod keymap;

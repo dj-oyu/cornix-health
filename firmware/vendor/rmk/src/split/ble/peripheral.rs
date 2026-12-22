@@ -1,5 +1,5 @@
-use bt_hci::cmd::le::LeSetPhy;
-use bt_hci::controller::ControllerCmdAsync;
+use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetPhy};
+use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use embassy_futures::join::join;
 use embassy_futures::select::select;
 use embassy_time::{Duration, Timer, with_timeout};
@@ -8,10 +8,11 @@ use trouble_host::prelude::*;
 use {super::PeerAddress, crate::storage::Storage, embedded_storage_async::nor_flash::NorFlash};
 
 use crate::CONNECTION_STATE;
-use crate::channel::KEY_EVENT_CHANNEL;
+use crate::split::ble::link;
 use crate::split::driver::{SplitDriverError, SplitReader, SplitWriter};
 use crate::split::peripheral::SplitPeripheral;
 use crate::split::{SPLIT_MESSAGE_MAX_SIZE, SplitMessage};
+use crate::telemetry::TIMED_KEY_CHANNEL;
 #[cfg(feature = "controller")]
 use crate::{
     channel::{CONTROLLER_CHANNEL, send_controller_event},
@@ -21,8 +22,9 @@ use crate::{
 /// Gatt service used in split peripheral to send split message to central
 #[gatt_service(uuid = "4dd5fbaa-18e5-4b07-bf0a-353698659946")]
 pub(crate) struct SplitBleService {
+    // Variable length: a key event has to fit into a single 27-byte radio packet
     #[characteristic(uuid = "0e6313e3-bd0b-45c2-8d2e-37a2e8128bc3", read, notify, indicate)]
-    pub(crate) message_to_central: [u8; SPLIT_MESSAGE_MAX_SIZE],
+    pub(crate) message_to_central: heapless::Vec<u8, SPLIT_MESSAGE_MAX_SIZE>,
 
     #[characteristic(uuid = "4b3514fb-cae4-4d38-a097-3a2a3d1c3b9c", write_without_response, read, notify)]
     pub(crate) message_to_peripheral: [u8; SPLIT_MESSAGE_MAX_SIZE],
@@ -37,14 +39,14 @@ pub(crate) struct BleSplitPeripheralServer {
 /// BLE driver for split peripheral
 pub(crate) struct BleSplitPeripheralDriver<'stack, 'server, 'c, P: PacketPool> {
     message_to_peripheral: Characteristic<[u8; SPLIT_MESSAGE_MAX_SIZE]>,
-    message_to_central: Characteristic<[u8; SPLIT_MESSAGE_MAX_SIZE]>,
+    message_to_central: Characteristic<heapless::Vec<u8, SPLIT_MESSAGE_MAX_SIZE>>,
     conn: &'c GattConnection<'stack, 'server, P>,
 }
 
 impl<'stack, 'server, 'c, P: PacketPool> BleSplitPeripheralDriver<'stack, 'server, 'c, P> {
     pub(crate) fn new(server: &'server BleSplitPeripheralServer, conn: &'c GattConnection<'stack, 'server, P>) -> Self {
         Self {
-            message_to_central: server.service.message_to_central,
+            message_to_central: server.service.message_to_central.clone(),
             message_to_peripheral: server.service.message_to_peripheral,
             conn,
         }
@@ -111,11 +113,15 @@ impl<'stack, 'server, 'c, P: PacketPool> SplitReader for BleSplitPeripheralDrive
 
 impl<'stack, 'server, 'c, P: PacketPool> SplitWriter for BleSplitPeripheralDriver<'stack, 'server, 'c, P> {
     async fn write(&mut self, message: &SplitMessage) -> Result<usize, SplitDriverError> {
-        let mut buf = [0_u8; SPLIT_MESSAGE_MAX_SIZE];
-        postcard::to_slice(message, &mut buf).map_err(|e| {
-            error!("Postcard serialize split message error: {}", e);
-            SplitDriverError::SerializeError
-        })?;
+        let mut buf = heapless::Vec::<u8, SPLIT_MESSAGE_MAX_SIZE>::new();
+        unwrap!(buf.resize_default(SPLIT_MESSAGE_MAX_SIZE));
+        let len = postcard::to_slice(message, &mut buf)
+            .map_err(|e| {
+                error!("Postcard serialize split message error: {}", e);
+                SplitDriverError::SerializeError
+            })?
+            .len();
+        buf.truncate(len);
         info!("Writing split message to central: {:?}", message);
         self.message_to_central.notify(self.conn, &buf).await.map_err(|e| {
             error!("BLE notify error: {:?}", e);
@@ -134,7 +140,7 @@ impl<'stack, 'server, 'c, P: PacketPool> SplitWriter for BleSplitPeripheralDrive
 /// * `stack` - The stack to use
 pub async fn initialize_nrf_ble_split_peripheral_and_run<
     'stack,
-    C: Controller + ControllerCmdAsync<LeSetPhy>,
+    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
     F: NorFlash,
     const ROW: usize,
     const COL: usize,
@@ -170,6 +176,12 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
 
     let peri_task = async {
         let server = BleSplitPeripheralServer::new_default("rmk").unwrap();
+        // Any host command waits for the host's HCI reset, which the configuration has to follow
+        #[cfg(feature = "_nrf_ble")]
+        {
+            let _ = stack.command(LeReadLocalSupportedFeatures::new()).await;
+            link::configure_controller();
+        }
         loop {
             CONNECTION_STATE.store(false, core::sync::atomic::Ordering::Release);
             #[cfg(feature = "controller")]
@@ -177,6 +189,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
             match split_peripheral_advertise(id, central_addr, &mut peripheral, &server).await {
                 Ok(conn) => {
                     info!("Connected to the central");
+                    link::on_connected(conn.raw().handle());
                     #[cfg(feature = "controller")]
                     send_controller_event(&mut controller_pub, ControllerEvent::SplitCentral(true));
                     let mut peripheral = SplitPeripheral::new(BleSplitPeripheralDriver::new(&server, &conn));
@@ -197,13 +210,14 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
                     }
                     // Start run peripheral service
                     select(storage.run(), peripheral.run()).await;
+                    link::on_disconnected();
                     info!("Disconnected from the central");
                 }
                 Err(BleHostError::BleHost(Error::Timeout)) => {
                     // Timeout, wait new keys to continue
                     error!("Connect to central timeout");
-                    KEY_EVENT_CHANNEL.clear();
-                    let _ = KEY_EVENT_CHANNEL.receive().await;
+                    TIMED_KEY_CHANNEL.clear();
+                    let _ = TIMED_KEY_CHANNEL.receive().await;
                     continue;
                 }
                 Err(e) => {
@@ -297,7 +311,7 @@ fn get_peri_advertiser<'a, C: Controller>(
 /// This is a background task that is required to run forever alongside any other BLE tasks.
 async fn ble_task<C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool>(mut runner: Runner<'_, C, P>) {
     loop {
-        if let Err(e) = runner.run().await {
+        if let Err(e) = runner.run_with_handler(&link::LinkEventHandler).await {
             panic!("[ble_task] error: {:?}", e);
         }
     }

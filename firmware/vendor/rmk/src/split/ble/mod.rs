@@ -1,4 +1,5 @@
 pub mod central;
+pub(crate) mod link;
 pub mod peripheral;
 
 use postcard::experimental::max_size::MaxSize;

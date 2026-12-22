@@ -1,12 +1,12 @@
 use core::cell::RefCell;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetPhy, LeSetScanParams};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
 use embedded_storage_async::nor_flash::NorFlash;
 use heapless::{Vec, VecView};
 use trouble_host::prelude::*;
@@ -21,6 +21,7 @@ use crate::channel::FLASH_CHANNEL;
 use crate::event::Event;
 #[cfg(feature = "storage")]
 use crate::split::ble::PeerAddress;
+use crate::split::ble::link;
 use crate::split::driver::{PeripheralManager, SplitDriverError, SplitReader, SplitWriter};
 use crate::split::{SPLIT_MESSAGE_MAX_SIZE, SplitMessage};
 use crate::storage::{FlashOperationMessage, Storage};
@@ -168,6 +169,10 @@ pub async fn read_peripheral_addresses<
 pub(crate) struct ScanHandler {}
 
 impl EventHandler for ScanHandler {
+    fn on_vendor(&self, vendor: &bt_hci::event::Vendor) {
+        link::on_vendor_event(vendor);
+    }
+
     fn on_adv_reports(&self, mut it: LeAdvReportsIter<'_>) {
         while let Some(Ok(report)) = it.next() {
             // Check advertisement data
@@ -270,6 +275,7 @@ pub(crate) async fn run_ble_peripheral_manager<
                     let e = defmt::Debug2Format(&e);
                     error!("BLE central error: {:?}", e);
                 }
+                link::on_disconnected();
                 crate::telemetry::set_peripheral_connected(peri_id, false);
             }
             Ok(Err(e)) => {
@@ -294,9 +300,18 @@ fn defaul_central_conn_param() -> ConnectParams {
     ConnectParams {
         min_connection_interval: Duration::from_micros(7500),
         max_connection_interval: Duration::from_micros(7500),
-        max_latency: 0, // Active typing: never skip a 7.5ms BLE event
+        max_latency: 0, // Setting up the connection: answer right away
         supervision_timeout: Duration::from_secs(5),
         ..Default::default()
+    }
+}
+
+/// Split link between bursts of typing. The peripheral skips events while it has nothing to send, but
+/// still sends a key at the very next one. Only messages to the peripheral (LEDs, layer) wait longer.
+fn normal_conn_param() -> ConnectParams {
+    ConnectParams {
+        max_latency: link::NORMAL_LATENCY,
+        ..defaul_central_conn_param()
     }
 }
 
@@ -324,9 +339,17 @@ fn deep_sleep_conn_param() -> ConnectParams {
     }
 }
 
-/// Upper bound for the active parameters to take effect after a wake-up
+/// Upper bound for new connection parameters to take effect
 /// (peripheral latency plus the link layer's update instant, in the deep sleep case).
-const WAKE_SETTLE_MS: u64 = 1500;
+const SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Pause in typing after which the fast interval is given up
+const FAST_HOLD: Duration = Duration::from_secs(3);
+
+/// Connections lost at the fast interval in a row. After `MAX_FAST_LINK_LOSSES` it stays off until reboot.
+static FAST_LINK_LOSSES: AtomicU8 = AtomicU8::new(0);
+const MAX_FAST_LINK_LOSSES: u8 = 3;
+static FAST_LINK_IN_USE: AtomicBool = AtomicBool::new(false);
 
 async fn run_central_manager_task<
     'a,
@@ -341,6 +364,7 @@ async fn run_central_manager_task<
     stack: &'a Stack<'a, C, P>,
     conn: &Connection<'a, P>,
 ) -> Result<(), BleHostError<C::Error>> {
+    link::on_connected(conn.handle());
     let client = GattClient::<C, P, 10>::new(stack, conn).await?;
 
     // Use 2M Phy
@@ -474,7 +498,7 @@ impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> Sp
 
         // Update last activity time when receiving key events from peripheral
         match &message {
-            SplitMessage::Key(_) => {
+            SplitMessage::Key(_) | SplitMessage::KeyAt { .. } => {
                 debug!("Key activity detected from peripheral");
                 update_activity_time();
             }
@@ -540,8 +564,29 @@ pub(crate) async fn wait_for_stack_started() {
     }
 }
 
-/// Sleep manager task for connection between split central and peripheral
-/// Handles sleep timeout and connection parameter adjustments using event-driven approach
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum LinkSpeed {
+    /// 7.5ms, set up by the connection itself
+    Setup,
+    /// 7.5ms, the peripheral skips empty events
+    Normal,
+    /// 2ms (LLPM) while typing
+    Fast,
+    /// 20ms
+    LightSleep,
+    /// 100ms
+    DeepSleep,
+}
+
+impl LinkSpeed {
+    fn is_sleep(self) -> bool {
+        matches!(self, Self::LightSleep | Self::DeepSleep)
+    }
+}
+
+/// Speed manager for the connection between split central and peripheral: fast while typing, slow when
+/// idle. `CENTRAL_SLEEP` reports activity (false) and the host going away (true).
 async fn sleep_manager_task<
     'a,
     C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
@@ -550,18 +595,6 @@ async fn sleep_manager_task<
     stack: &'a Stack<'a, C, P>,
     conn: &Connection<'a, P>,
 ) -> Result<(), BleHostError<C::Error>> {
-    // Skip sleep management if timeout is 0 (disabled)
-    if SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS == 0 {
-        info!("Sleep management disabled (timeout = 0)");
-        core::future::pending::<()>().await;
-        return Ok(());
-    }
-
-    info!(
-        "Sleep manager started with {}s timeout",
-        SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS
-    );
-
     #[cfg(feature = "controller")]
     let mut controller_pub = unwrap!(CONTROLLER_CHANNEL.publisher());
 
@@ -569,56 +602,116 @@ async fn sleep_manager_task<
     SLEEPING_STATE.store(false, Ordering::Release);
     crate::telemetry::set_split_link_slow(false);
 
-    let mut deep = false;
-    loop {
-        if !SLEEPING_STATE.load(Ordering::Acquire) {
-            // Wait for timeout or activity (false signal means activity/wakeup)
-            deep = match select(
-                Timer::after_secs(SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS.into()),
-                CENTRAL_SLEEP.wait(),
-            )
-            .await
-            {
-                // Idle timeout: sleep lightly as long as a host may be in use
-                Either::First(_) => !CONNECTION_STATE.load(Ordering::Acquire),
-                // Host suspended or advertising timed out
-                Either::Second(true) => true,
-                Either::Second(false) => {
-                    debug!("Activity detected, resetting sleep timeout");
-                    continue;
-                }
-            };
+    if FAST_LINK_IN_USE.swap(false, Ordering::AcqRel) {
+        let losses = FAST_LINK_LOSSES.load(Ordering::Acquire).saturating_add(1);
+        FAST_LINK_LOSSES.store(losses, Ordering::Release);
+        warn!("Split link was lost at the fast interval, {} in a row", losses);
+    }
+    let mut fast_failures = 0;
 
-            info!("Entering sleep mode, deep: {}", deep);
-            let conn_params = if deep {
+    let mut speed = LinkSpeed::Setup;
+    let mut last_activity = Instant::now();
+    loop {
+        // When to slow down without further activity
+        let slow_down_at = match speed {
+            LinkSpeed::Setup | LinkSpeed::Fast => Some(last_activity + FAST_HOLD),
+            LinkSpeed::Normal if SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS > 0 => {
+                Some(last_activity + Duration::from_secs(SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS.into()))
+            }
+            _ => None,
+        };
+        let event = match slow_down_at {
+            Some(at) => with_deadline(at, CENTRAL_SLEEP.wait()).await.ok(),
+            None => Some(CENTRAL_SLEEP.wait().await),
+        };
+
+        let host_in_use = CONNECTION_STATE.load(Ordering::Acquire);
+        let target = match event {
+            Some(false) => {
+                last_activity = Instant::now();
+                let fast_allowed = host_in_use
+                    && link::peer_supports_link_features()
+                    && fast_failures < 2
+                    && FAST_LINK_LOSSES.load(Ordering::Acquire) < MAX_FAST_LINK_LOSSES;
+                if fast_allowed {
+                    LinkSpeed::Fast
+                } else if speed.is_sleep() {
+                    LinkSpeed::Normal
+                } else {
+                    speed
+                }
+            }
+            // Host suspended or advertising timed out
+            Some(true) if SPLIT_CENTRAL_SLEEP_TIMEOUT_SECONDS > 0 => LinkSpeed::DeepSleep,
+            Some(true) => speed,
+            None => match speed {
+                LinkSpeed::Setup | LinkSpeed::Fast => LinkSpeed::Normal,
+                // Sleep lightly as long as a host may be in use
+                _ if host_in_use => LinkSpeed::LightSleep,
+                _ => LinkSpeed::DeepSleep,
+            },
+        };
+        if target == speed {
+            continue;
+        }
+        info!("Split link speed: {:?} -> {:?}", speed, target);
+
+        if target.is_sleep() {
+            crate::telemetry::set_split_link_slow(true);
+            let params = if target == LinkSpeed::DeepSleep {
                 deep_sleep_conn_param()
             } else {
                 light_sleep_conn_param()
             };
-
-            crate::telemetry::set_split_link_slow(true);
-            update_conn_params(stack, conn, &conn_params).await;
-            SLEEPING_STATE.store(true, Ordering::Release);
-            #[cfg(feature = "controller")]
-            send_controller_event(&mut controller_pub, ControllerEvent::Sleep(true));
-        } else if CENTRAL_SLEEP.wait().await {
-            // Already asleep, but the host is gone now: slow the link down further
-            if !deep {
-                info!("Entering deep sleep mode");
-                deep = true;
-                update_conn_params(stack, conn, &deep_sleep_conn_param()).await;
+            update_conn_params(stack, conn, &params).await;
+            FAST_LINK_IN_USE.store(false, Ordering::Release);
+            if !speed.is_sleep() {
+                SLEEPING_STATE.store(true, Ordering::Release);
+                #[cfg(feature = "controller")]
+                send_controller_event(&mut controller_pub, ControllerEvent::Sleep(true));
             }
-        } else {
-            info!("Waking up from sleep mode due to activity");
+            speed = target;
+            continue;
+        }
+
+        if speed.is_sleep() {
             SLEEPING_STATE.store(false, Ordering::Release);
             #[cfg(feature = "controller")]
             send_controller_event(&mut controller_pub, ControllerEvent::Sleep(false));
-
-            // Restore normal connection parameters
-            update_conn_params(stack, conn, &defaul_central_conn_param()).await;
-            // Keep the wider left/right de-skew until the faster interval is really in effect
-            Timer::after_millis(WAKE_SETTLE_MS).await;
+        }
+        if speed.is_sleep() || target == LinkSpeed::Normal {
+            update_conn_params(stack, conn, &normal_conn_param()).await;
+            // Keep the longer hold until the faster interval is really in effect
+            link::wait_for_interval(5_000..=8_000, SETTLE_TIMEOUT).await;
             crate::telemetry::set_split_link_slow(false);
+            if speed == LinkSpeed::Fast {
+                // Typed a whole burst without losing the link
+                FAST_LINK_LOSSES.store(0, Ordering::Release);
+            }
+            FAST_LINK_IN_USE.store(false, Ordering::Release);
+            speed = LinkSpeed::Normal;
+        }
+        if target == LinkSpeed::Fast {
+            // The controller only accepts the fast interval coming from 10ms or less, so it has to be
+            // confirmed first. Anchor points also have to work to notice whether the switch succeeded.
+            if !link::wait_for_interval(5_000..=10_000, Duration::from_millis(500)).await {
+                fast_failures += 1;
+                continue;
+            }
+            FAST_LINK_IN_USE.store(true, Ordering::Release);
+            if link::request_fast_interval(conn.handle()).await
+                && link::wait_for_interval(1..=link::FAST_INTERVAL_US + 500, SETTLE_TIMEOUT).await
+            {
+                speed = LinkSpeed::Fast;
+                crate::telemetry::set_fast_link_seen();
+            } else {
+                warn!("Fast interval did not take effect");
+                fast_failures += 1;
+                FAST_LINK_IN_USE.store(false, Ordering::Release);
+                // Whatever the link is doing now, bring it back to known parameters
+                update_conn_params(stack, conn, &normal_conn_param()).await;
+                speed = LinkSpeed::Normal;
+            }
         }
     }
 }

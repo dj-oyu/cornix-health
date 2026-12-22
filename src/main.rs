@@ -98,6 +98,8 @@ fn main() -> iced::Result {
             );
             println!("ble_profile:   {}/{}", t.active_ble_profile, t.ble_profiles_num);
             println!("split_conn:    {}", t.split_connected);
+            println!("split_fast:    {} (since the right half connected)", t.split_fast_seen);
+            println!("split_times:   {} (since the right half connected)", t.split_key_times_seen);
             println!("ble_host_conn: {}", t.ble_host_connected);
             println!("usb_cfg:       {}", t.usb_configured);
             println!("uptime_secs:   {}", t.uptime_secs);

@@ -1,5 +1,8 @@
 #[cfg(feature = "_ble")]
-use bt_hci::{cmd::le::LeSetPhy, controller::ControllerCmdAsync};
+use bt_hci::{
+    cmd::le::{LeReadLocalSupportedFeatures, LeSetPhy},
+    controller::{ControllerCmdAsync, ControllerCmdSync},
+};
 use embassy_futures::select::select3;
 #[cfg(not(feature = "_ble"))]
 use embedded_io_async::{Read, Write};
@@ -16,7 +19,7 @@ use {crate::storage::Storage, embedded_storage_async::nor_flash::NorFlash, troub
 use super::SplitMessage;
 use super::driver::{SplitReader, SplitWriter};
 use crate::CONNECTION_STATE;
-use crate::channel::{EVENT_CHANNEL, KEY_EVENT_CHANNEL};
+use crate::channel::EVENT_CHANNEL;
 #[cfg(not(feature = "_ble"))]
 use crate::split::serial::SerialSplitDriver;
 use crate::state::ConnectionState;
@@ -31,7 +34,9 @@ use crate::state::ConnectionState;
 /// * `storage` - (optional) The storage to save the central address
 pub async fn run_rmk_split_peripheral<
     'a,
-    #[cfg(feature = "_ble")] C: Controller + ControllerCmdAsync<LeSetPhy>,
+    #[cfg(feature = "_ble")] C: Controller
+        + ControllerCmdAsync<LeSetPhy>
+        + ControllerCmdSync<LeReadLocalSupportedFeatures>,
     #[cfg(not(feature = "_ble"))] S: Write + Read,
     #[cfg(feature = "_ble")] F: NorFlash,
     #[cfg(feature = "_ble")] const ROW: usize,
@@ -60,6 +65,22 @@ pub async fn run_rmk_split_peripheral<
     .await;
 }
 
+/// Attach the typing time to a key event if the central understands it.
+fn key_message(time: embassy_time::Instant, event: crate::event::KeyboardEvent) -> SplitMessage {
+    #[cfg(feature = "_ble")]
+    if crate::split::ble::link::peer_supports_link_features()
+        && let Some((anchor, offset_us)) = crate::split::ble::link::to_link_time(time)
+    {
+        return SplitMessage::KeyAt {
+            event,
+            anchor,
+            offset_us,
+        };
+    }
+    let _ = time;
+    SplitMessage::Key(event)
+}
+
 /// The split peripheral instance.
 pub(crate) struct SplitPeripheral<S: SplitWriter + SplitReader> {
     split_driver: S,
@@ -83,7 +104,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
         loop {
             match select3(
                 self.split_driver.read(),
-                KEY_EVENT_CHANNEL.receive(),
+                crate::telemetry::TIMED_KEY_CHANNEL.receive(),
                 EVENT_CHANNEL.receive(),
             )
             .await
@@ -119,6 +140,15 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                             #[cfg(feature = "controller")]
                             send_controller_event(&mut controller_pub, ControllerEvent::Layer(layer));
                         }
+                        #[cfg(feature = "_ble")]
+                        SplitMessage::Hello(version) => {
+                            use crate::split::ble::link;
+                            link::set_peer_version(version);
+                            self.split_driver
+                                .write(&SplitMessage::Hello(link::LINK_VERSION))
+                                .await
+                                .ok();
+                        }
                         SplitMessage::LedStatus(rgb6) => {
                             crate::cornix_led::set_local_leds(rgb6);
                         }
@@ -131,11 +161,11 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         }
                     }
                 },
-                embassy_futures::select::Either3::Second(e) => {
+                embassy_futures::select::Either3::Second((time, e)) => {
                     // Only send the key event if the connection is established
                     if CONNECTION_STATE.load(core::sync::atomic::Ordering::Acquire) {
                         debug!("Writing split key event to central");
-                        self.split_driver.write(&SplitMessage::Key(e)).await.ok();
+                        self.split_driver.write(&key_message(time, e)).await.ok();
                     } else {
                         debug!("Connection not established, skipping key event");
                     }
