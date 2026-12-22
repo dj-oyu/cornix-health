@@ -21,8 +21,11 @@ pub const CMD_PUSH_EVENT: u8 = 0x10;
 
 pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
 const DEFAULT_CENTRAL_DELAY_MS: u8 = 5;
-/// De-skew while the split link runs at its 20ms idle interval (one interval plus margin).
-const SLOW_LINK_CENTRAL_DELAY_MS: u8 = 25;
+/// De-skew while the split link runs at its 20ms idle interval.
+///
+/// This is the middle of the right half's 0..=20ms radio delay, not its maximum: a fixed hold longer
+/// than the actual delay lets a right-half key overtake a left-half key that was typed first.
+const SLOW_LINK_CENTRAL_DELAY_MS: u8 = 10;
 
 static IS_CENTRAL: AtomicBool = AtomicBool::new(false);
 static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
@@ -74,8 +77,8 @@ pub(crate) fn set_split_link_slow(slow: bool) {
     SPLIT_LINK_SLOW.store(slow, Ordering::Release);
 }
 
-/// Delay applied to left-half keys: the configured value, widened while the split link is still
-/// waking up so the first right-half keys cannot be overtaken. 0 (de-skew disabled) stays 0.
+/// Delay applied to left-half keys: the configured value, or the slow-link one if larger while the
+/// split link is still waking up. 0 (de-skew disabled) stays 0.
 fn effective_central_delay_ms() -> u8 {
     let delay = get_central_delay_ms();
     if delay > 0 && SPLIT_LINK_SLOW.load(Ordering::Acquire) {

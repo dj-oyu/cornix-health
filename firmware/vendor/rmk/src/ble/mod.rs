@@ -316,6 +316,15 @@ pub(crate) async fn run_ble<
     join(background_task, async {
         #[cfg(feature = "controller")]
         let mut controller_pub = unwrap!(CONTROLLER_CHANNEL.publisher());
+
+        // Must run after the host's HCI reset and before the first advertising/connection.
+        // Any host command waits for that initialization.
+        #[cfg(all(feature = "split", feature = "_nrf_ble"))]
+        {
+            let _ = stack.command(LeReadLocalSupportedFeatures::new()).await;
+            set_acl_event_length();
+        }
+
         loop {
             // Advertising state
             #[cfg(feature = "controller")]
@@ -983,6 +992,37 @@ async fn run_ble_keyboard<
         ble_hid_server,
     )
     .await;
+}
+
+/// Radio time reserved per connection event, in microseconds.
+///
+/// The controller default (7500us) fills the whole 7.5ms split interval, so on the central half the
+/// split link and the BLE host link always collide and keep postponing each other. 1250us still fits
+/// a 27-byte packet pair on the 1M PHY; the controller extends events by itself when there is no conflict.
+#[cfg(all(feature = "split", feature = "_nrf_ble"))]
+const ACL_EVENT_LENGTH_US: u32 = 1250;
+
+#[cfg(all(feature = "split", feature = "_nrf_ble"))]
+fn set_acl_event_length() {
+    // `sdc_hci_cmd_vs_event_length_set_t`: a single packed u32
+    #[repr(C, packed)]
+    struct EventLengthSet {
+        event_length_us: u32,
+    }
+    unsafe extern "C" {
+        // Provided by the SoftDevice Controller that nrf-sdc links into the firmware
+        fn sdc_hci_cmd_vs_event_length_set(params: *const EventLengthSet) -> u8;
+    }
+
+    let params = EventLengthSet {
+        event_length_us: ACL_EVENT_LENGTH_US,
+    };
+    // SAFETY: the controller is enabled, `params` outlives the call, and like every nrf-sdc command
+    // this runs in thread mode on the single executor.
+    let status = unsafe { sdc_hci_cmd_vs_event_length_set(&params) };
+    if status != 0 {
+        error!("Failed to set ACL event length: {}", status);
+    }
 }
 
 // Update the PHY to 2M
