@@ -21,9 +21,12 @@ pub const CMD_PUSH_EVENT: u8 = 0x10;
 
 pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
 const DEFAULT_CENTRAL_DELAY_MS: u8 = 5;
+/// De-skew while the split link runs at its 20ms idle interval (one interval plus margin).
+const SLOW_LINK_CENTRAL_DELAY_MS: u8 = 25;
 
 static IS_CENTRAL: AtomicBool = AtomicBool::new(false);
 static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
+static SPLIT_LINK_SLOW: AtomicBool = AtomicBool::new(false);
 
 // Live Tap Dance (Morse) telemetry state
 static MORSE_STATE: AtomicU8 = AtomicU8::new(0);
@@ -67,6 +70,21 @@ pub fn get_central_delay_ms() -> u8 {
     CENTRAL_DELAY_MS.load(Ordering::Acquire)
 }
 
+pub(crate) fn set_split_link_slow(slow: bool) {
+    SPLIT_LINK_SLOW.store(slow, Ordering::Release);
+}
+
+/// Delay applied to left-half keys: the configured value, widened while the split link is still
+/// waking up so the first right-half keys cannot be overtaken. 0 (de-skew disabled) stays 0.
+fn effective_central_delay_ms() -> u8 {
+    let delay = get_central_delay_ms();
+    if delay > 0 && SPLIT_LINK_SLOW.load(Ordering::Acquire) {
+        delay.max(SLOW_LINK_CENTRAL_DELAY_MS)
+    } else {
+        delay
+    }
+}
+
 pub fn set_central_delay_ms(ms: u8) {
     let clamped = ms.min(MAX_CENTRAL_DELAY_MS);
     let old = CENTRAL_DELAY_MS.swap(clamped, Ordering::Release);
@@ -81,7 +99,7 @@ pub async fn send_local_key_event(event: KeyboardEvent) {
         if event.pressed {
             crate::cornix_led::prewake_rail();
         }
-        let delay = get_central_delay_ms();
+        let delay = effective_central_delay_ms();
         let due = Instant::now() + Duration::from_millis(delay as u64);
         LEFT_DELAY_CHANNEL.send((due, event)).await;
     } else {
@@ -192,6 +210,8 @@ pub(crate) fn set_ble_host_connected(connected: bool) {
 pub(crate) fn set_usb_configured(configured: bool) {
     let old = USB_CONFIGURED.swap(configured, Ordering::Release);
     if old != configured {
+        // The LED rail stays on while USB powered; let the driver re-evaluate it
+        crate::cornix_led::notify_power_source_changed();
         notify_changed();
     }
 }

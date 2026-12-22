@@ -1025,12 +1025,19 @@ pub(crate) async fn update_conn_params<
     conn: &Connection<'b, P>,
     params: &ConnectParams,
 ) {
+    let mut retries = 0;
     loop {
         match conn.update_connection_params(stack, params).await {
             Err(BleHostError::BleHost(Error::Hci(error))) => {
                 if 0x3A == error.to_status().into_inner() {
                     // Busy, retry
                     info!("[update_conn_params] HCI busy: {:?}", error);
+                    embassy_time::Timer::after_millis(100).await;
+                    continue;
+                } else if matches!(error.to_status().into_inner(), 0x0C | 0x23 | 0x2A) && retries < 30 {
+                    // A previous update is still pending (e.g. a key press right after entering
+                    // sleep). Giving up here would leave the link at the wrong speed.
+                    retries += 1;
                     embassy_time::Timer::after_millis(100).await;
                     continue;
                 } else {
