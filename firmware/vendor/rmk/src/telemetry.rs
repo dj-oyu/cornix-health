@@ -17,6 +17,7 @@ pub const CMD_SET_BLE_PROFILE: u8 = 0x02;
 pub const CMD_SET_CONNECTION_TYPE: u8 = 0x03;
 pub const CMD_SET_CENTRAL_DELAY: u8 = 0x04;
 pub const CMD_SET_LED_CONFIG: u8 = 0x05;
+pub const CMD_TAP_STATS: u8 = 0x06;
 pub const CMD_PUSH_EVENT: u8 = 0x10;
 
 pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
@@ -287,6 +288,9 @@ pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
         return build_packet(req.get(1).copied().unwrap_or(0), 1);
     }
     let cmd = req[1];
+    if cmd == CMD_TAP_STATS {
+        return crate::tap_stats::handle_command(req);
+    }
     let status = match cmd {
         CMD_GET_HEALTH => 0,
         CMD_SET_BLE_PROFILE => {

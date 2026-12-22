@@ -6,6 +6,7 @@ mod hid;
 mod icon;
 mod mini;
 mod notify;
+mod tapstats;
 mod tray;
 
 use config::{AppConfig, BT_SLOTS, LAYER_COUNT, LAYER_PALETTE_NAMES};
@@ -19,6 +20,7 @@ use iced::{
 };
 use mini::{MiniMessage, MiniState};
 use std::time::Instant;
+use tapstats::{StatsMessage, TapStats};
 use tray::{TrayAction, TrayController};
 
 const POLL_INTERVAL_SECS: u64 = 3;
@@ -105,6 +107,15 @@ fn main() -> iced::Result {
         return Ok(());
     }
 
+    // `cornix-health --tap-stats` prints the Tap Dance timing histograms and exits.
+    if args.iter().any(|a| a == "--tap-stats") {
+        match hid::read_tap_stats_once() {
+            Ok(stats) => print!("{}", tapstats::report(&stats)),
+            Err(e) => println!("tap_stats: {e}"),
+        }
+        return Ok(());
+    }
+
     let start_visible = args.iter().any(|a| a == "--show");
     let start_mini = args.iter().any(|a| a == "--mini");
 
@@ -137,6 +148,9 @@ struct App {
     main_window: Option<window::Id>,
     mini_window: Option<window::Id>,
     mini_hovered: bool,
+    stats_window: Option<window::Id>,
+    tap_stats: Option<TapStats>,
+    tap_stats_error: Option<String>,
     mini_anim_start: Instant,
     last_refresh: Instant,
 }
@@ -151,6 +165,8 @@ enum Message {
     ToggleWindow,
     ToggleMini,
     Mini(MiniMessage),
+    ToggleStats,
+    Stats(StatsMessage),
     SetOutputMode(u8),
     SwitchBtProfile(u8),
     EditBtName(usize, String),
@@ -188,9 +204,20 @@ impl App {
         }
     }
 
+    fn stats_window_settings() -> window::Settings {
+        window::Settings {
+            size: Size::new(tapstats::WINDOW_WIDTH, tapstats::WINDOW_HEIGHT),
+            exit_on_close_request: false,
+            icon: icon::window_icon(),
+            ..Default::default()
+        }
+    }
+
     fn title(&self, id: window::Id) -> String {
         if self.mini_window == Some(id) {
             "Cornix Mini".to_string()
+        } else if self.stats_window == Some(id) {
+            "Cornix 打鍵時間".to_string()
         } else {
             "Cornix Health".to_string()
         }
@@ -238,6 +265,9 @@ impl App {
             main_window,
             mini_window,
             mini_hovered: false,
+            stats_window: None,
+            tap_stats: None,
+            tap_stats_error: None,
             mini_anim_start: Instant::now(),
             last_refresh: Instant::now(),
         };
@@ -300,6 +330,11 @@ impl App {
         self.sync_tray();
     }
 
+    fn request_tap_stats(&mut self, clear: bool) {
+        self.tap_stats_error = None;
+        self.hid_client.send(HidCommand::ReadTapStats { clear });
+    }
+
     fn sync_tray(&mut self) {
         if let Some(tray) = &mut self.tray {
             tray.update(&self.status, self.telemetry.as_ref(), &self.config);
@@ -338,6 +373,9 @@ impl App {
                 if self.mini_window == Some(id) {
                     self.mini_window = None;
                     self.mini_hovered = false;
+                }
+                if self.stats_window == Some(id) {
+                    self.stats_window = None;
                 }
                 Task::none()
             }
@@ -380,6 +418,20 @@ impl App {
                     }
                 }
             },
+            Message::ToggleStats => {
+                if let Some(id) = self.stats_window.take() {
+                    window::close(id)
+                } else {
+                    self.request_tap_stats(false);
+                    let (id, task) = window::open(Self::stats_window_settings());
+                    self.stats_window = Some(id);
+                    task.map(|_| Message::WindowOpened)
+                }
+            }
+            Message::Stats(msg) => {
+                self.request_tap_stats(matches!(msg, StatsMessage::Clear));
+                Task::none()
+            }
             Message::SetOutputMode(mode) => {
                 self.hid_error = None;
                 self.hid_client.send(HidCommand::SetConnectionType(mode));
@@ -495,6 +547,9 @@ impl App {
                         HidEvent::Connected => {
                             self.hid_connected = true;
                             self.hid_error = None;
+                            if self.stats_window.is_some() {
+                                self.request_tap_stats(false);
+                            }
                             // Auto-sync saved LED & de-skew settings whenever keyboard connects
                             self.hid_client.send(HidCommand::SetCentralDelayMs(self.config.central_delay_ms));
                             self.hid_client.send(HidCommand::SetLedConfig {
@@ -507,6 +562,7 @@ impl App {
                         HidEvent::Disconnected => {
                             self.hid_connected = false;
                             self.telemetry = None;
+                            self.tap_stats = None;
                             tray_dirty = true;
                         }
                         HidEvent::Snapshot(snap) => {
@@ -515,6 +571,13 @@ impl App {
                             self.telemetry_at = Instant::now();
                             self.check_low_battery_alerts();
                             tray_dirty = true;
+                        }
+                        HidEvent::TapStats(Ok(stats)) => {
+                            self.tap_stats = Some(stats);
+                            self.tap_stats_error = None;
+                        }
+                        HidEvent::TapStats(Err(e)) => {
+                            self.tap_stats_error = Some(e);
                         }
                         HidEvent::Error(e) => {
                             self.hid_error = Some(e);
@@ -570,6 +633,9 @@ impl App {
                 if self.mini_window == Some(id) {
                     self.mini_window = None;
                     self.mini_hovered = false;
+                }
+                if self.stats_window == Some(id) {
+                    self.stats_window = None;
                 }
                 window::close(id)
             }
@@ -650,6 +716,15 @@ impl App {
             return mini::view(state, layer_name).map(Message::Mini);
         }
 
+        if self.stats_window == Some(id) {
+            return tapstats::view(
+                self.tap_stats.as_ref(),
+                self.hid_connected,
+                self.tap_stats_error.as_deref(),
+            )
+            .map(Message::Stats);
+        }
+
         self.view_main()
     }
 
@@ -680,6 +755,7 @@ impl App {
             ]
             .spacing(2),
             space::horizontal(),
+            button(text("打鍵時間").size(12)).on_press(Message::ToggleStats),
             button(text("Mini").size(12)).on_press(Message::ToggleMini),
             button(text("更新").size(12)).on_press(Message::Refresh),
         ]
