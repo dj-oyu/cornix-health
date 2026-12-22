@@ -97,6 +97,7 @@ pub mod split;
 pub mod state;
 #[cfg(feature = "storage")]
 pub mod storage;
+mod tap_stats;
 pub mod telemetry;
 #[cfg(not(feature = "_no_usb"))]
 pub mod usb;

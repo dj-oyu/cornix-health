@@ -8,6 +8,7 @@
 //! simultaneously. On BLE (where only `0xFF60:0x61` exists), one-shot commands can still be
 //! dispatched explicitly via `send_fallback_command`.
 
+use crate::tapstats::{KINDS, KeyStats, TapStats};
 use hidapi::{HidApi, HidDevice};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -25,6 +26,14 @@ pub const CMD_SET_BLE_PROFILE: u8 = 0x02;
 pub const CMD_SET_CONNECTION_TYPE: u8 = 0x03;
 pub const CMD_SET_CENTRAL_DELAY: u8 = 0x04;
 pub const CMD_SET_LED_CONFIG: u8 = 0x05;
+
+/// Tap Dance timing histograms (`health-0.12+`)
+pub const CMD_TAP_STATS: u8 = 0x06;
+const TAP_STATS_MARKER: u8 = 0xA6;
+const TAP_STATS_SUMMARY: u8 = 0;
+const TAP_STATS_PAGE: u8 = 1;
+const TAP_STATS_CLEAR: u8 = 2;
+const TAP_STATS_BINS_PER_PAGE: usize = 10;
 
 pub const LED_FLAG_BT: u8 = 0x01;
 pub const LED_FLAG_USB: u8 = 0x02;
@@ -70,6 +79,7 @@ pub enum HidEvent {
     Connected,
     Disconnected,
     Snapshot(TelemetrySnapshot),
+    TapStats(Result<TapStats, String>),
     Error(String),
 }
 
@@ -87,6 +97,8 @@ pub enum HidCommand {
         flags: u8,
         preview: u8,
     },
+    /// Read the Tap Dance timing histograms, optionally clearing them first
+    ReadTapStats { clear: bool },
 }
 
 pub struct HidClient {
@@ -136,6 +148,93 @@ pub fn probe_once() -> Option<TelemetrySnapshot> {
     parse_packet(&buf[..n])
 }
 
+/// One-shot synchronous read for `--tap-stats` CLI mode.
+pub fn read_tap_stats_once() -> Result<TapStats, String> {
+    let mut api = HidApi::new().map_err(|e| e.to_string())?;
+    let dev = open_health_device(&mut api).ok_or("USBで接続されていません")?;
+    read_tap_stats(&dev, false, |_| {})
+}
+
+fn read_tap_stats(
+    dev: &HidDevice,
+    clear: bool,
+    mut on_snapshot: impl FnMut(TelemetrySnapshot),
+) -> Result<TapStats, String> {
+    collect_tap_stats(clear, |req| tap_stats_request(dev, req, &mut on_snapshot))
+}
+
+/// Walk the summary and every page of each used key. `request` sends `[sub, index, kind, first_bin]` and returns
+/// the 32-byte reply.
+fn collect_tap_stats(
+    clear: bool,
+    mut request: impl FnMut([u8; 4]) -> Result<[u8; 32], String>,
+) -> Result<TapStats, String> {
+    let sub = if clear { TAP_STATS_CLEAR } else { TAP_STATS_SUMMARY };
+    let summary = request([sub, 0, 0, 0])?;
+    let used = u32::from_le_bytes([summary[8], summary[9], summary[10], summary[11]]);
+    let bin_ms = u16::from(summary[12]);
+    let bin_count = usize::from(summary[13]);
+
+    let mut keys = Vec::new();
+    for index in (0..32u8).filter(|i| used & (1 << i) != 0) {
+        let mut key = KeyStats {
+            index,
+            hold_timeout_ms: 0,
+            gap_timeout_ms: 0,
+            bins: std::array::from_fn(|_| Vec::with_capacity(bin_count)),
+        };
+        for kind in 0..KINDS {
+            for first in (0..bin_count).step_by(TAP_STATS_BINS_PER_PAGE) {
+                let page = request([TAP_STATS_PAGE, index, kind as u8, first as u8])?;
+                key.hold_timeout_ms = u16::from_le_bytes([page[8], page[9]]);
+                key.gap_timeout_ms = u16::from_le_bytes([page[10], page[11]]);
+                key.bins[kind].extend(page[12..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            }
+        }
+        keys.push(key);
+    }
+    Ok(TapStats { bin_ms, keys })
+}
+
+fn tap_stats_request(
+    dev: &HidDevice,
+    req: [u8; 4],
+    on_snapshot: &mut impl FnMut(TelemetrySnapshot),
+) -> Result<[u8; 32], String> {
+    let packet = [HEALTH_MAGIC, CMD_TAP_STATS, req[0], req[1], req[2], req[3]];
+    write_packet(dev, &packet).map_err(|e| format!("HID 送信失敗: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut buf = [0u8; 65];
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let n = dev
+            .read_timeout(&mut buf, left.as_millis() as i32)
+            .map_err(|e| format!("HID 受信失敗: {e}"))?;
+        let Some(data) = health_payload(&buf[..n]) else {
+            continue;
+        };
+        if data[1] == CMD_TAP_STATS {
+            if data.len() < 32 || data[2] != TAP_STATS_MARKER {
+                return Err("打鍵時間の集計には、左手側のファームウェア health-0.12 以降が必要です".to_string());
+            }
+            // Skip a late reply to an earlier request
+            if data[4..8] != req {
+                continue;
+            }
+            if data[3] != 0 {
+                return Err("キーボードが集計の読み出しを拒否しました".to_string());
+            }
+            let mut reply = [0u8; 32];
+            reply.copy_from_slice(&data[..32]);
+            return Ok(reply);
+        }
+        if let Some(snap) = parse_packet(data) {
+            on_snapshot(snap);
+        }
+    }
+    Err("キーボードから応答がありません".to_string())
+}
+
 fn worker_loop(cmd_rx: Receiver<HidCommand>, evt_tx: Sender<HidEvent>) {
     let mut api = match HidApi::new() {
         Ok(a) => a,
@@ -154,6 +253,15 @@ fn worker_loop(cmd_rx: Receiver<HidCommand>, evt_tx: Sender<HidEvent>) {
         // Handle queued commands (may arrive before or after connect)
         loop {
             match cmd_rx.try_recv() {
+                Ok(HidCommand::ReadTapStats { clear }) => {
+                    let result = match device.as_ref() {
+                        Some(dev) => read_tap_stats(dev, clear, |snap| {
+                            let _ = evt_tx.send(HidEvent::Snapshot(snap));
+                        }),
+                        None => Err("USBで接続されていません".to_string()),
+                    };
+                    let _ = evt_tx.send(HidEvent::TapStats(result));
+                }
                 Ok(cmd) => {
                     if let Some(dev) = device.as_ref() {
                         if let Err(e) = send_cmd(dev, cmd) {
@@ -289,6 +397,7 @@ fn send_cmd(dev: &HidDevice, cmd: HidCommand) -> Result<(), hidapi::HidError> {
                 preview,
             ],
         ),
+        HidCommand::ReadTapStats { .. } => Ok(()), // needs replies: handled by the worker loop
     }
 }
 
@@ -301,14 +410,22 @@ fn write_packet(dev: &HidDevice, payload: &[u8]) -> Result<(), hidapi::HidError>
     Ok(())
 }
 
-fn parse_packet(raw: &[u8]) -> Option<TelemetrySnapshot> {
-    let data = if raw.len() >= 22 && raw[0] == HEALTH_MAGIC {
-        raw
+/// The packet without the report ID some platforms put in front
+fn health_payload(raw: &[u8]) -> Option<&[u8]> {
+    if raw.len() >= 22 && raw[0] == HEALTH_MAGIC {
+        Some(raw)
     } else if raw.len() >= 23 && raw[0] == 0x00 && raw[1] == HEALTH_MAGIC {
-        &raw[1..]
+        Some(&raw[1..])
     } else {
+        None
+    }
+}
+
+fn parse_packet(raw: &[u8]) -> Option<TelemetrySnapshot> {
+    let data = health_payload(raw)?;
+    if data[1] == CMD_TAP_STATS && data[2] == TAP_STATS_MARKER {
         return None;
-    };
+    }
 
     let left_pct = (data[7] <= 100).then_some(data[7]);
     let left_mv_raw = u16::from_le_bytes([data[8], data[9]]);
@@ -357,4 +474,46 @@ fn parse_packet(raw: &[u8]) -> Option<TelemetrySnapshot> {
         },
         morse_total_ms: (data.get(31).copied().unwrap_or(0) as u16) * 2,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_every_page_of_used_keys() {
+        let stats = collect_tap_stats(false, |[sub, index, kind, first]| {
+            let mut reply = [0u8; 32];
+            match sub {
+                TAP_STATS_SUMMARY => {
+                    reply[8] = 0b110;
+                    reply[12] = 10;
+                    reply[13] = 40;
+                }
+                TAP_STATS_PAGE => {
+                    reply[8] = 115;
+                    reply[10] = 110;
+                    reply[12] = index * 100 + kind * 10 + first / 10;
+                }
+                _ => panic!("unexpected request"),
+            }
+            Ok(reply)
+        })
+        .unwrap();
+        assert_eq!(stats.keys.len(), 2);
+        let key = &stats.keys[1];
+        assert_eq!((key.index, key.hold_timeout_ms, key.gap_timeout_ms), (2, 115, 110));
+        assert_eq!(key.bins[1].len(), 40);
+        assert_eq!((key.bins[1][0], key.bins[1][30], key.bins[1][31]), (210, 213, 0));
+    }
+
+    #[test]
+    fn tap_stats_reply_is_not_a_snapshot() {
+        let mut reply = [0u8; 32];
+        reply[..3].copy_from_slice(&[HEALTH_MAGIC, CMD_TAP_STATS, TAP_STATS_MARKER]);
+        assert!(parse_packet(&reply).is_none());
+        // Older firmware answers with a plain snapshot
+        reply[2] = 1;
+        assert!(parse_packet(&reply).is_some());
+    }
 }

@@ -388,6 +388,7 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
 
         // Process key
         let key_action = &self.keymap.borrow_mut().get_action_with_layer_cache(event);
+        self.record_tap_stats(key_action, event);
 
         if self.combo_on {
             if let (Some(key_action), is_combo) = self.process_combo(key_action, event).await {
@@ -1911,6 +1912,21 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
             }
         } else {
             error!("Macro not found");
+        }
+    }
+
+    /// Count tap-dance key timings for cornix-health
+    fn record_tap_stats(&self, key_action: &KeyAction, event: KeyboardEvent) {
+        match key_action {
+            KeyAction::Morse(index) if event.pressed => crate::tap_stats::record_press(*index),
+            KeyAction::Morse(index) => {
+                let keymap = self.keymap.borrow();
+                let hold = Self::morse_timeout(&keymap, key_action, true).as_millis() as u16;
+                let gap = Self::morse_timeout(&keymap, key_action, false).as_millis() as u16;
+                crate::tap_stats::record_release(*index, hold, gap);
+            }
+            _ if event.pressed => crate::tap_stats::record_other_press(),
+            _ => {}
         }
     }
 

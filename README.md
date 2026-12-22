@@ -37,6 +37,9 @@ cargo run -- --show
 
 # GUI を開かずに現在値だけ確認
 cargo run -- --dump
+
+# タップダンスの打鍵時間の集計を表示（health-0.12 以降を USB 接続時）
+cargo run -- --tap-stats
 ```
 
 ## カスタムファームウェア
