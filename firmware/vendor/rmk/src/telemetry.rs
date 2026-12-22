@@ -21,8 +21,13 @@ pub const CMD_PUSH_EVENT: u8 = 0x10;
 
 pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
 const DEFAULT_CENTRAL_DELAY_MS: u8 = 5;
+/// Minimum de-skew while the left half also serves a BLE host. Both links share one radio, so a
+/// right-half key can lose a 7.5ms event to the host link and arrive one interval late.
+const BLE_HOST_CENTRAL_DELAY_MS: u8 = 15;
 /// De-skew while the split link runs at its 20ms idle interval (one interval plus margin).
 const SLOW_LINK_CENTRAL_DELAY_MS: u8 = 25;
+/// Same, when that 20ms event can also be lost to the BLE host link (two intervals).
+const SLOW_LINK_BLE_HOST_CENTRAL_DELAY_MS: u8 = 40;
 
 static IS_CENTRAL: AtomicBool = AtomicBool::new(false);
 static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
@@ -74,15 +79,24 @@ pub(crate) fn set_split_link_slow(slow: bool) {
     SPLIT_LINK_SLOW.store(slow, Ordering::Release);
 }
 
-/// Delay applied to left-half keys: the configured value, widened while the split link is still
-/// waking up so the first right-half keys cannot be overtaken. 0 (de-skew disabled) stays 0.
+/// Delay applied to left-half keys: the configured value, widened while right-half keys take longer
+/// to arrive (BLE host connected, split link waking up) so they cannot be overtaken.
+/// 0 (de-skew disabled) stays 0.
 fn effective_central_delay_ms() -> u8 {
     let delay = get_central_delay_ms();
-    if delay > 0 && SPLIT_LINK_SLOW.load(Ordering::Acquire) {
-        delay.max(SLOW_LINK_CENTRAL_DELAY_MS)
-    } else {
-        delay
+    if delay == 0 {
+        return 0;
     }
+    let floor = match (
+        SPLIT_LINK_SLOW.load(Ordering::Acquire),
+        BLE_HOST_CONNECTED.load(Ordering::Acquire),
+    ) {
+        (false, false) => 0,
+        (false, true) => BLE_HOST_CENTRAL_DELAY_MS,
+        (true, false) => SLOW_LINK_CENTRAL_DELAY_MS,
+        (true, true) => SLOW_LINK_BLE_HOST_CENTRAL_DELAY_MS,
+    };
+    delay.max(floor)
 }
 
 pub fn set_central_delay_ms(ms: u8) {
