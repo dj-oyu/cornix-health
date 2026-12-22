@@ -40,4 +40,16 @@ pub(crate) enum SplitMessage {
     Layer(u8),
     /// 2x RGB LED status colors [r0, g0, b0, r1, g1, b1] from central to peripheral
     LedStatus([u8; 6]),
+    // New messages go to the end: a half with an older firmware ignores what it does not know.
+    /// Version of the link features (`ble::link::LINK_VERSION`) the sender supports.
+    /// The central asks first, the peripheral answers.
+    Hello(u8),
+    /// Key event with the time it was typed, relative to a connection event of the split link
+    KeyAt {
+        event: KeyboardEvent,
+        /// Connection event counter
+        anchor: u16,
+        /// Microseconds after the start of that connection event
+        offset_us: i32,
+    },
 }

@@ -9,7 +9,7 @@ use {crate::channel::FLASH_CHANNEL, crate::split::ble::PeerAddress, crate::stora
 
 use super::SplitMessage;
 use crate::CONNECTION_STATE;
-use crate::channel::{CONTROLLER_CHANNEL, EVENT_CHANNEL, KEY_EVENT_CHANNEL};
+use crate::channel::{CONTROLLER_CHANNEL, EVENT_CHANNEL};
 use crate::event::{ControllerEvent, Event, KeyboardEvent, KeyboardEventPos};
 use crate::input_device::InputDevice;
 
@@ -52,18 +52,24 @@ pub(crate) struct PeripheralManager<
     transceiver: T,
     /// Peripheral id
     id: usize,
+    /// When the key event last returned by `read_event` was typed, if known
+    key_time: Option<Instant>,
 }
 
 impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFSET: usize, T: SplitReader + SplitWriter>
     PeripheralManager<ROW, COL, ROW_OFFSET, COL_OFFSET, T>
 {
     pub(crate) fn new(transceiver: T, id: usize) -> Self {
-        Self { transceiver, id }
+        Self {
+            transceiver,
+            id,
+            key_time: None,
+        }
     }
 
     /// Run the manager.
     ///
-    /// The manager receives from the peripheral and forward the message to `KEY_EVENT_CHANNEL`.
+    /// The manager receives from the peripheral and forwards key events to be merged with the central's own.
     /// It also sync the `ConnectionState` to the peripheral periodically.
     pub(crate) async fn run(mut self) {
         let mut conn_state = CONNECTION_STATE.load(Ordering::Acquire);
@@ -74,6 +80,12 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                 _ => error!("SplitDriver write error: {:?}", e),
             }
         }
+        // Ask whether the peripheral supports the fast link and timed key events
+        #[cfg(feature = "_ble")]
+        let _ = self
+            .transceiver
+            .write(&SplitMessage::Hello(crate::split::ble::link::LINK_VERSION))
+            .await;
         // Sync current right-half LED colors on connect
         let initial_leds = crate::cornix_led::get_right_leds_bytes();
         let _ = self.transceiver.write(&SplitMessage::LedStatus(initial_leds)).await;
@@ -98,7 +110,9 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
             .await
             {
                 Either4::First(event) => match event {
-                    Event::Key(key_event) => KEY_EVENT_CHANNEL.send(key_event).await,
+                    Event::Key(key_event) => {
+                        crate::telemetry::send_peripheral_key_event(key_event, self.key_time).await
+                    }
                     Event::Battery(val) => {
                         crate::telemetry::update_peripheral_battery(self.id, val);
                     }
@@ -172,6 +186,11 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                             _ => error!("SplitDriver write error: {:?}", e),
                         }
                     }
+                    #[cfg(feature = "_ble")]
+                    if !crate::split::ble::link::peer_supports_link_features() {
+                        let hello = SplitMessage::Hello(crate::split::ble::link::LINK_VERSION);
+                        let _ = self.transceiver.write(&hello).await;
+                    }
                     last_sync_time = Instant::now();
                 }
                 Either4::Fourth(()) => {
@@ -193,7 +212,26 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
 {
     async fn read_event(&mut self) -> Event {
         loop {
-            match self.transceiver.read().await {
+            let message = self.transceiver.read().await;
+            self.key_time = None;
+            // Unpack timed key events
+            #[cfg(feature = "_ble")]
+            let message = match message {
+                Ok(SplitMessage::KeyAt {
+                    event,
+                    anchor,
+                    offset_us,
+                }) => {
+                    self.key_time = crate::split::ble::link::from_link_time(anchor, offset_us);
+                    Ok(SplitMessage::Key(event))
+                }
+                Ok(SplitMessage::Hello(version)) => {
+                    crate::split::ble::link::set_peer_version(version);
+                    continue;
+                }
+                m => m,
+            };
+            match message {
                 Ok(SplitMessage::Key(e)) => {
                     match e.pos {
                         KeyboardEventPos::Key(key_pos) => {

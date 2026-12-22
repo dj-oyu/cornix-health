@@ -4,10 +4,11 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant};
+use embassy_time::{Duration, Instant, with_deadline};
 
 use crate::RawMutex;
 use crate::event::KeyboardEvent;
+use crate::key_timing::{OrderQueue, Side};
 
 pub const HEALTH_MAGIC: u8 = 0xF0;
 pub const HEALTH_PROTOCOL_VERSION: u8 = 1;
@@ -21,11 +22,13 @@ pub const CMD_PUSH_EVENT: u8 = 0x10;
 
 pub const MAX_CENTRAL_DELAY_MS: u8 = 20;
 const DEFAULT_CENTRAL_DELAY_MS: u8 = 5;
-/// De-skew while the split link runs at its 20ms idle interval.
+/// Hold while the split link runs at its 20ms idle interval.
 ///
-/// This is the middle of the right half's 0..=20ms radio delay, not its maximum: a fixed hold longer
-/// than the actual delay lets a right-half key overtake a left-half key that was typed first.
+/// This is the middle of the right half's 0..=20ms radio delay, not its maximum: for keys without a
+/// time, a hold longer than the actual delay lets a right-half key overtake an earlier left-half key.
 const SLOW_LINK_CENTRAL_DELAY_MS: u8 = 10;
+/// Upper limit of the hold while the split link runs at its fast interval (one 2ms interval plus margin).
+const FAST_LINK_CENTRAL_DELAY_MS: u8 = 3;
 
 static IS_CENTRAL: AtomicBool = AtomicBool::new(false);
 static CENTRAL_DELAY_MS: AtomicU8 = AtomicU8::new(DEFAULT_CENTRAL_DELAY_MS);
@@ -63,7 +66,10 @@ pub(crate) fn update_morse(state: u8, index: u8, pattern: u16, rem_ms: u16, tota
         notify_changed();
     }
 }
-pub static LEFT_DELAY_CHANNEL: Channel<RawMutex, (Instant, KeyboardEvent), 16> = Channel::new();
+/// Key events of both halves with the time they were typed, on their way to `run_key_order`
+static KEY_ORDER_CHANNEL: Channel<RawMutex, (Instant, Side, KeyboardEvent), 16> = Channel::new();
+/// Key events of the peripheral half with the time they were typed, on their way to the central
+pub(crate) static TIMED_KEY_CHANNEL: Channel<RawMutex, (Instant, KeyboardEvent), 16> = Channel::new();
 
 pub fn mark_central() {
     IS_CENTRAL.store(true, Ordering::Release);
@@ -77,15 +83,31 @@ pub(crate) fn set_split_link_slow(slow: bool) {
     SPLIT_LINK_SLOW.store(slow, Ordering::Release);
 }
 
-/// Delay applied to left-half keys: the configured value, or the slow-link one if larger while the
-/// split link is still waking up. 0 (de-skew disabled) stays 0.
-fn effective_central_delay_ms() -> u8 {
+#[cfg(all(feature = "split", feature = "_ble"))]
+fn split_interval_us() -> u32 {
+    crate::split::ble::link::interval_us()
+}
+#[cfg(not(all(feature = "split", feature = "_ble")))]
+fn split_interval_us() -> u32 {
+    0
+}
+
+/// How long key events are held after they were typed, to wait for earlier ones of the other half.
+/// This is the configured value, shorter on a fast split link and longer on a slow one.
+/// 0 (de-skew disabled) stays 0.
+fn effective_central_delay() -> Duration {
     let delay = get_central_delay_ms();
-    if delay > 0 && SPLIT_LINK_SLOW.load(Ordering::Acquire) {
+    let interval = split_interval_us();
+    let ms = if delay == 0 {
+        0
+    } else if SPLIT_LINK_SLOW.load(Ordering::Acquire) || interval > 10_000 {
         delay.max(SLOW_LINK_CENTRAL_DELAY_MS)
+    } else if (1..=3_000).contains(&interval) {
+        delay.min(FAST_LINK_CENTRAL_DELAY_MS)
     } else {
         delay
-    }
+    };
+    Duration::from_millis(ms as u64)
 }
 
 pub fn set_central_delay_ms(ms: u8) {
@@ -96,17 +118,56 @@ pub fn set_central_delay_ms(ms: u8) {
     }
 }
 
-/// Route a local key event through the central de-skew FIFO when running on the central half.
+/// Send a key event of this half on its way, stamped with the current time.
 pub async fn send_local_key_event(event: KeyboardEvent) {
+    let now = Instant::now();
     if IS_CENTRAL.load(Ordering::Acquire) {
         if event.pressed {
             crate::cornix_led::prewake_rail();
         }
-        let delay = effective_central_delay_ms();
-        let due = Instant::now() + Duration::from_millis(delay as u64);
-        LEFT_DELAY_CHANNEL.send((due, event)).await;
+        KEY_ORDER_CHANNEL.send((now, Side::Central, event)).await;
     } else {
-        crate::channel::KEY_EVENT_CHANNEL.send(event).await;
+        TIMED_KEY_CHANNEL.send((now, event)).await;
+    }
+}
+
+/// Queue a key event received from the peripheral half. `typed` is the time it was typed, if known.
+#[cfg(feature = "split")]
+pub(crate) async fn send_peripheral_key_event(event: KeyboardEvent, typed: Option<Instant>) {
+    let now = Instant::now();
+    if typed.is_some() {
+        KEY_TIMES_SEEN.store(true, Ordering::Release);
+    }
+    // Without a usable time the event is due right away
+    let time = typed.map_or(now.saturating_sub(effective_central_delay()), |t| t.min(now));
+    KEY_ORDER_CHANNEL.send((time, Side::Peripheral, event)).await;
+}
+
+/// Merge the key events of both halves in the order they were typed. Runs on the central half.
+pub(crate) async fn run_key_order() {
+    let mut queue = OrderQueue::<KeyboardEvent, 16>::new();
+    loop {
+        let received = match queue.oldest() {
+            None => Some(KEY_ORDER_CHANNEL.receive().await),
+            Some(oldest) => {
+                let due = Instant::from_micros(oldest) + effective_central_delay();
+                with_deadline(due, KEY_ORDER_CHANNEL.receive()).await.ok()
+            }
+        };
+        // Sort in everything that has arrived before releasing anything
+        let mut next = received;
+        while let Some((time, side, event)) = next {
+            queue.push(time.as_micros(), side, event);
+            next = if queue.is_full() { None } else { KEY_ORDER_CHANNEL.try_receive().ok() };
+        }
+        while let Some(oldest) = queue.oldest() {
+            if !queue.is_full() && Instant::from_micros(oldest) + effective_central_delay() > Instant::now() {
+                break;
+            }
+            if let Some(event) = queue.pop() {
+                crate::channel::KEY_EVENT_CHANNEL.send(event).await;
+            }
+        }
     }
 }
 
@@ -115,6 +176,15 @@ static CENTRAL_BATTERY_MV: AtomicU16 = AtomicU16::new(0);
 static PERIPHERAL_BATTERY_PCT: AtomicU8 = AtomicU8::new(0xFF);
 static PERIPHERAL_BATTERY_MV: AtomicU16 = AtomicU16::new(0);
 static PERIPHERAL_CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Since the peripheral connected: the fast interval was reached / a key arrived with its time
+static FAST_LINK_SEEN: AtomicBool = AtomicBool::new(false);
+static KEY_TIMES_SEEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_fast_link_seen() {
+    if !FAST_LINK_SEEN.swap(true, Ordering::Release) {
+        notify_changed();
+    }
+}
 
 static ACTIVE_LAYER: AtomicU8 = AtomicU8::new(0);
 static DEFAULT_LAYER: AtomicU8 = AtomicU8::new(0);
@@ -189,6 +259,8 @@ pub(crate) fn set_peripheral_connected(peri_id: usize, connected: bool) {
         return;
     }
     let old = PERIPHERAL_CONNECTED.swap(connected, Ordering::Release);
+    FAST_LINK_SEEN.store(false, Ordering::Release);
+    KEY_TIMES_SEEN.store(false, Ordering::Release);
     if old != connected {
         notify_changed();
     }
@@ -260,6 +332,12 @@ pub(crate) fn build_packet(cmd: u8, status: u8) -> [u8; 32] {
     }
     if USB_CONFIGURED.load(Ordering::Acquire) {
         flags |= 0x04;
+    }
+    if FAST_LINK_SEEN.load(Ordering::Acquire) {
+        flags |= 0x08;
+    }
+    if KEY_TIMES_SEEN.load(Ordering::Acquire) {
+        flags |= 0x10;
     }
     pkt[16] = flags;
     pkt[17] = status;

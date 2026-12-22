@@ -47,6 +47,9 @@ pub struct TelemetrySnapshot {
     pub split_connected: bool,
     pub ble_host_connected: bool,
     pub usb_configured: bool,
+    /// Since the right half connected: its link reached the fast interval / a key arrived with its time (health-0.13+)
+    pub split_fast_seen: bool,
+    pub split_key_times_seen: bool,
     pub last_status: u8,
     pub uptime_secs: u32,
     pub central_delay_ms: u8,
@@ -333,6 +336,8 @@ fn parse_packet(raw: &[u8]) -> Option<TelemetrySnapshot> {
         split_connected: (flags & 0x01) != 0,
         ble_host_connected: (flags & 0x02) != 0,
         usb_configured: (flags & 0x04) != 0,
+        split_fast_seen: (flags & 0x08) != 0,
+        split_key_times_seen: (flags & 0x10) != 0,
         last_status: data[17],
         uptime_secs,
         central_delay_ms: data.get(22).copied().unwrap_or(0),
