@@ -199,8 +199,12 @@ static ADC_DIVIDER_TOTAL: AtomicU32 = AtomicU32::new(2806);
 
 pub(crate) static TELEMETRY_CHANGED: Signal<RawMutex, ()> = Signal::new();
 
+/// Same as [`TELEMETRY_CHANGED`], for the companion app over BLE: a signal wakes only one task.
+pub(crate) static APP_TELEMETRY_CHANGED: Signal<RawMutex, ()> = Signal::new();
+
 pub(crate) fn notify_changed() {
     TELEMETRY_CHANGED.signal(());
+    APP_TELEMETRY_CHANGED.signal(());
 }
 
 pub(crate) fn set_adc_divider(measured: u32, total: u32) {
@@ -361,6 +365,34 @@ pub(crate) fn build_packet(cmd: u8, status: u8) -> [u8; 32] {
     pkt
 }
 
+/// Requests accepted from the companion app over BLE.
+///
+/// Any app on the paired phone can use this service, so it only reads the keymap. Keymap writes,
+/// macros (they may hold passwords), matrix state, unlock and bootloader commands stay refused.
+pub(crate) fn is_app_command_allowed(req: &[u8; 32]) -> bool {
+    match req[0] {
+        HEALTH_MAGIC => matches!(
+            req[1],
+            CMD_GET_HEALTH
+                | CMD_SET_BLE_PROFILE
+                | CMD_SET_CONNECTION_TYPE
+                | CMD_SET_CENTRAL_DELAY
+                | CMD_SET_LED_CONFIG
+        ),
+        // Protocol version, layer count
+        0x01 | 0x11 => true,
+        // Keymap buffer: 4 header bytes leave room for 28
+        0x12 => req[3] <= 28,
+        // Vial: encoder, then number of dynamic entries / tap dance / combo
+        0xFE => match req[1] {
+            0x03 => true,
+            0x0D => matches!(req[2], 0x00 | 0x01 | 0x03),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
     if req.len() < 2 || req[0] != HEALTH_MAGIC {
         return build_packet(req.get(1).copied().unwrap_or(0), 1);
@@ -452,4 +484,52 @@ pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
         _ => 1,
     };
     build_packet(cmd, status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(bytes: &[u8]) -> bool {
+        let mut req = [0u8; 32];
+        req[..bytes.len()].copy_from_slice(bytes);
+        is_app_command_allowed(&req)
+    }
+
+    #[test]
+    fn app_can_read_state_and_keymap() {
+        for req in [
+            &[HEALTH_MAGIC, CMD_GET_HEALTH][..],
+            &[HEALTH_MAGIC, CMD_SET_LED_CONFIG, 50, 7],
+            &[0x11],
+            &[0x12, 0, 0, 28],
+            &[0xFE, 0x03, 0, 1],
+            &[0xFE, 0x0D, 0x00],
+            &[0xFE, 0x0D, 0x01, 3],
+            &[0xFE, 0x0D, 0x03, 3],
+        ] {
+            assert!(allowed(req), "{req:02X?}");
+        }
+    }
+
+    #[test]
+    fn app_cannot_write_or_read_secrets() {
+        for req in [
+            &[HEALTH_MAGIC, CMD_TAP_STATS][..],
+            &[0x02, 0x03],       // matrix state
+            &[0x05, 0, 0, 0],    // set keycode
+            &[0x06],             // keymap reset
+            &[0x0A],             // eeprom reset
+            &[0x0B],             // bootloader
+            &[0x0E, 0, 0, 28],   // macros
+            &[0x12, 0, 0, 29],   // oversized read
+            &[0x13, 0, 0, 28],   // set keymap buffer
+            &[0xFE, 0x04],       // set encoder
+            &[0xFE, 0x06],       // unlock
+            &[0xFE, 0x0D, 0x02], // set tap dance
+            &[0xFE, 0x0D, 0x04], // set combo
+        ] {
+            assert!(!allowed(req), "{req:02X?}");
+        }
+    }
 }
