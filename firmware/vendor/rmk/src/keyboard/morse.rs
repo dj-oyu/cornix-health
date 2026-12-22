@@ -110,6 +110,25 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
                             pattern.followed_by_tap()
                         };
 
+                        // A quick repeat (e.g. mashing Backspace) can run past every configured pattern. Fire the taps
+                        // completed so far and let this tap start a new sequence, instead of dropping them all.
+                        let completed_action = if hold {
+                            None
+                        } else {
+                            Self::action_before_dead_end(self.keymap.borrow().behavior, &k.action, pattern)
+                        };
+                        if let Some(action) = completed_action {
+                            k.state = KeyState::Released(TAP);
+                            k.press_time = released_time; // Use release time as the "press_time"
+                            k.timeout_time =
+                                released_time + Self::morse_timeout(&self.keymap.borrow(), &k.action, false);
+
+                            let mut press_event = event;
+                            press_event.pressed = true;
+                            self.process_key_action_tap(action, press_event).await;
+                            return;
+                        }
+
                         let final_action =
                             Self::try_predict_final_action(self.keymap.borrow().behavior, &k.action, pattern);
                         if let Some(action) = final_action {
@@ -176,6 +195,26 @@ impl<'a, const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_E
         }
 
         self.held_buffer.keys.sort_unstable_by_key(|k| k.timeout_time);
+    }
+
+    /// If no configured pattern starts with `pattern`, returns the action of the pattern without its last tap.
+    ///
+    /// `None` when the sequence can still be completed, when there is nothing before the last tap, or when a single
+    /// tap could not start a new sequence.
+    fn action_before_dead_end(
+        behavior_config: &BehaviorConfig,
+        key_action: &KeyAction,
+        pattern: MorsePattern,
+    ) -> Option<Action> {
+        let KeyAction::Morse(idx) = key_action else {
+            return None;
+        };
+        let morse = behavior_config.morse.morses.get(*idx as usize)?;
+        let reachable = |start: MorsePattern| morse.actions.keys().any(|p| p.starts_with(start));
+        if pattern.pattern_length() < 2 || reachable(pattern) || !reachable(TAP) {
+            return None;
+        }
+        morse.get(MorsePattern::from_u16(pattern.to_u16() >> 1))
     }
 
     pub fn action_from_pattern(

@@ -361,3 +361,115 @@ rusty_fork_test! {
 
 
 }
+
+/// Space and Backspace as used on the Cornix: tap / hold repeat the key, tap-then-hold is something else,
+/// and no double tap is configured.
+fn create_quick_repeat_keyboard() -> Keyboard<'static, 1, 4, 1> {
+    let keymap = [[[td!(0), td!(1), k!(A), k!(B)]]];
+    let behavior_config = BehaviorConfig {
+        morse: MorsesConfig {
+            enable_flow_tap: false,
+            default_profile: MorseProfile::new(
+                Some(false),
+                Some(MorseMode::HoldOnOtherPress),
+                Some(250u16),
+                Some(250u16),
+            ),
+            morses: Vec::from_slice(&[
+                Morse::new_from_vial(
+                    Action::Key(KeyCode::Space),
+                    Action::Key(KeyCode::Space),
+                    Action::Key(KeyCode::Enter),
+                    Action::No,
+                    MorseProfile::new(None, None, Some(115u16), Some(115u16)),
+                ),
+                Morse::new_from_vial(
+                    Action::Key(KeyCode::Backspace),
+                    Action::Key(KeyCode::Backspace),
+                    Action::KeyWithModifier(KeyCode::A, ModifierCombination::LCTRL),
+                    Action::No,
+                    MorseProfile::new(None, None, Some(110u16), Some(110u16)),
+                ),
+            ])
+            .unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    static BEHAVIOR_CONFIG: static_cell::StaticCell<BehaviorConfig> = static_cell::StaticCell::new();
+    static KEY_CONFIG: static_cell::StaticCell<PositionalConfig<1, 4>> = static_cell::StaticCell::new();
+    Keyboard::new(wrap_keymap(
+        keymap,
+        KEY_CONFIG.init(PositionalConfig::default()),
+        BEHAVIOR_CONFIG.init(behavior_config),
+    ))
+}
+
+rusty_fork_test! {
+    #[test]
+    fn test_quick_repeat_keeps_every_tap() {
+        key_sequence_test! {
+            keyboard: create_quick_repeat_keyboard(),
+            sequence: [
+                [0, 1, true, 10], [0, 1, false, 60],
+                [0, 1, true, 80], [0, 1, false, 60],
+                [0, 1, true, 80], [0, 1, false, 60],
+                [0, 2, true, 300], [0, 2, false, 30],
+            ],
+            expected_reports: [
+                [0, [kc_to_u8!(Backspace), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+                [0, [kc_to_u8!(Backspace), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+                [0, [kc_to_u8!(Backspace), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+                [0, [kc_to_u8!(A), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+            ]
+        };
+    }
+
+    #[test]
+    fn test_quick_repeat_then_other_key() {
+        key_sequence_test! {
+            keyboard: create_quick_repeat_keyboard(),
+            sequence: [
+                [0, 0, true, 10], [0, 0, false, 60],
+                [0, 0, true, 60], [0, 0, false, 60],
+                [0, 2, true, 40], [0, 2, false, 30],
+            ],
+            expected_reports: [
+                [0, [kc_to_u8!(Space), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+                [0, [kc_to_u8!(Space), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+                [0, [kc_to_u8!(A), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+            ]
+        };
+    }
+
+    #[test]
+    fn test_tap_then_hold_after_quick_repeat() {
+        key_sequence_test! {
+            keyboard: create_quick_repeat_keyboard(),
+            sequence: [
+                [0, 0, true, 10], [0, 0, false, 60],
+                [0, 0, true, 80], [0, 0, false, 60],
+                [0, 0, true, 80], [0, 0, false, 200],
+            ],
+            expected_reports: [
+                [0, [kc_to_u8!(Space), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+                [0, [kc_to_u8!(Enter), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+            ]
+        };
+    }
+
+    #[test]
+    fn test_tap_then_hold_still_works() {
+        key_sequence_test! {
+            keyboard: create_quick_repeat_keyboard(),
+            sequence: [
+                [0, 0, true, 10], [0, 0, false, 60],
+                [0, 0, true, 80], [0, 0, false, 200],
+            ],
+            expected_reports: [
+                [0, [kc_to_u8!(Enter), 0, 0, 0, 0, 0]], [0, [0, 0, 0, 0, 0, 0]],
+            ]
+        };
+    }
+}
