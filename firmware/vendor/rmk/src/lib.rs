@@ -68,6 +68,7 @@ use crate::state::ConnectionState;
 pub mod ble;
 mod boot;
 pub mod channel;
+pub(crate) mod charge;
 pub mod combo;
 pub mod config;
 #[cfg(feature = "controller")]

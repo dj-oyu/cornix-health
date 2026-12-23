@@ -89,6 +89,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
         // Sync current right-half LED colors on connect
         let initial_leds = crate::cornix_led::get_right_leds_bytes();
         let _ = self.transceiver.write(&SplitMessage::LedStatus(initial_leds)).await;
+        let _ = self
+            .transceiver
+            .write(&SplitMessage::LedBrightness(crate::cornix_led::get_brightness()))
+            .await;
 
         let mut last_sync_time = Instant::now();
         let mut subscriber = CONTROLLER_CHANNEL
@@ -194,6 +198,10 @@ impl<const ROW: usize, const COL: usize, const ROW_OFFSET: usize, const COL_OFFS
                     last_sync_time = Instant::now();
                 }
                 Either4::Fourth(()) => {
+                    if crate::cornix_led::take_brightness_changed() {
+                        let brightness = crate::cornix_led::get_brightness();
+                        let _ = self.transceiver.write(&SplitMessage::LedBrightness(brightness)).await;
+                    }
                     let rgb6 = crate::cornix_led::get_right_leds_bytes();
                     if let Err(e) = self.transceiver.write(&SplitMessage::LedStatus(rgb6)).await {
                         match e {

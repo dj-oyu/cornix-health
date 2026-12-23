@@ -52,4 +52,6 @@ pub(crate) enum SplitMessage {
         /// Microseconds after the start of that connection event
         offset_us: i32,
     },
+    /// LED brightness (0..=100) from central to peripheral, for the lamp the peripheral drives by itself
+    LedBrightness(u8),
 }

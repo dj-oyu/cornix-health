@@ -9,12 +9,13 @@
 //! 1. BT profile switch (2.5s): 4-LED slot bar (selected slot bright cyan, other 3 dim suspend blue)
 //! 2. USB connected     (2.0s): subtle emerald-cyan pulse across all 4 LEDs
 //! 3. Live modifiers          : LED0=Shift (amber), LED1=Ctrl (red), LED2=Alt (green), LED3=GUI (purple)
-//! 4. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 2.0s idle.
+//! 4. Charging                : each half pulses its inner LED dim green by itself (see `charge`)
+//! 5. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 2.0s idle.
 //!
 //! WS2812 chips draw current even when dark, so on battery the rail is powered only while an LED is
 //! lit (plus the 2.0s tail). Pre-waking it on every key press happens only on USB power.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_futures::join::join;
 use embassy_futures::select::{Either, select};
@@ -22,6 +23,9 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 
 use crate::RawMutex;
+#[cfg(feature = "_nrf_ble")]
+use crate::charge::ChargeMonitor;
+use crate::charge::{Lamp, pulse_level};
 
 const LEFT_DATA_PIN: u8 = 24;
 const LEFT_POWER_PIN: u8 = 13;
@@ -44,6 +48,11 @@ const COLOR_USB: [u8; 3] = [0, 14, 22];
 const COLOR_BT_ACTIVE: [u8; 3] = [0, 20, 32];
 const COLOR_BT_INACTIVE: [u8; 3] = [2, 2, 6];
 const COLOR_BT_OVERFLOW: [u8; 3] = [6, 4, 10];
+
+/// Brightest point of the charging pulse, at the default brightness
+const CHARGE_PEAK_LEVEL: u8 = 16;
+const CHARGE_FRAME_MS: u64 = 40;
+const CHARGE_POLL_MS: u64 = 2_000;
 
 const COLOR_MOD_SHIFT: [u8; 3] = [22, 16, 0]; // Amber
 const COLOR_MOD_CTRL: [u8; 3] = [24, 4, 4]; // Red
@@ -91,6 +100,13 @@ static RIGHT_LED0: AtomicU32 = AtomicU32::new(0);
 static RIGHT_LED1: AtomicU32 = AtomicU32::new(0);
 pub(crate) static PERIPHERAL_LED_SIGNAL: Signal<RawMutex, ()> = Signal::new();
 
+static BRIGHTNESS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Latest battery ADC reading of this half, 0 while unknown
+static BATTERY_ADC: AtomicU16 = AtomicU16::new(0);
+/// `charge::Lamp` of this half
+static CHARGE_LAMP: AtomicU8 = AtomicU8::new(Lamp::Off as u8);
+
 static CENTRAL_STATE_SIGNAL: Signal<RawMutex, ()> = Signal::new();
 
 #[inline]
@@ -114,9 +130,67 @@ pub(crate) fn get_flags() -> u8 {
 pub(crate) fn set_config(brightness: u8, flags: u8) {
     let b = brightness.min(100);
     let f = flags & LED_FLAGS_ALL;
-    LED_BRIGHTNESS.store(b, Ordering::Release);
+    let old = LED_BRIGHTNESS.swap(b, Ordering::AcqRel);
     LED_FLAGS.store(f, Ordering::Release);
+    if old != b {
+        BRIGHTNESS_CHANGED.store(true, Ordering::Release);
+        PERIPHERAL_LED_SIGNAL.signal(());
+        LOCAL_LED_SIGNAL.signal(());
+    }
     CENTRAL_STATE_SIGNAL.signal(());
+}
+
+/// Whether the brightness still has to be sent to the right half.
+pub(crate) fn take_brightness_changed() -> bool {
+    BRIGHTNESS_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+/// Right half only: follow the brightness configured on the left half.
+pub(crate) fn set_brightness_from_central(brightness: u8) {
+    LED_BRIGHTNESS.store(brightness.min(100), Ordering::Release);
+    LOCAL_LED_SIGNAL.signal(());
+}
+
+pub(crate) fn set_battery_adc(val: u16) {
+    BATTERY_ADC.store(val, Ordering::Release);
+}
+
+/// Follow the cable and the battery of this half and choose what the charging lamp shows.
+#[cfg(feature = "_nrf_ble")]
+async fn watch_charging() {
+    let mut monitor = ChargeMonitor::default();
+    loop {
+        // Also true for a charger without data lines, unlike `is_usb_configured`
+        let plugged = embassy_nrf::pac::POWER.usbregstatus().read().vbusdetect();
+        let battery_mv = match BATTERY_ADC.load(Ordering::Acquire) {
+            0 => 0,
+            val => crate::telemetry::battery_percent_and_mv(val).1,
+        };
+        let lamp = monitor.update(Instant::now().as_millis(), plugged, battery_mv) as u8;
+        if CHARGE_LAMP.swap(lamp, Ordering::AcqRel) != lamp {
+            LOCAL_LED_SIGNAL.signal(());
+        }
+        Timer::after_millis(CHARGE_POLL_MS).await;
+    }
+}
+
+/// Colors of the charging lamp, `None` if it is off. `started` is when the pulse began.
+fn charge_lamp_leds(started: &mut Option<Instant>) -> Option<[[u8; 3]; 2]> {
+    let lamp = CHARGE_LAMP.load(Ordering::Acquire);
+    let brightness = LED_BRIGHTNESS.load(Ordering::Acquire);
+    if lamp == Lamp::Off as u8 || brightness == 0 {
+        *started = None;
+        return None;
+    }
+    // Below 3 levels there would be no visible pulse
+    let peak = (CHARGE_PEAK_LEVEL as u16 * brightness as u16 / 50).max(3) as u8;
+    let level = if lamp == Lamp::Full as u8 {
+        peak
+    } else {
+        pulse_level(started.get_or_insert_with(Instant::now).elapsed().as_millis(), peak)
+    };
+    // The first LED of either chain is the inner one
+    Some([[0, level, level / 4], COLOR_OFF])
 }
 
 fn scale_rgb(c: [u8; 3], brightness: u8) -> [u8; 3] {
@@ -282,8 +356,16 @@ pub(crate) async fn run_central_led_manager() {
     join(logic_task, run_led_driver(true)).await;
 }
 
-/// Drives the local 2-LED WS2812 strip via nRF52840 SPIM3 EasyDMA (no interrupt masking).
+/// Drives the LEDs of this half, including its charging lamp.
 pub(crate) async fn run_led_driver(is_left: bool) {
+    #[cfg(feature = "_nrf_ble")]
+    join(drive_strip(is_left), watch_charging()).await;
+    #[cfg(not(feature = "_nrf_ble"))]
+    drive_strip(is_left).await;
+}
+
+/// Drives the local 2-LED WS2812 strip via nRF52840 SPIM3 EasyDMA (no interrupt masking).
+async fn drive_strip(is_left: bool) {
     #[cfg(feature = "_nrf_ble")]
     {
         let (data_pin, power_pin) = if is_left {
@@ -294,6 +376,7 @@ pub(crate) async fn run_led_driver(is_left: bool) {
 
         let mut rail_on = false;
         let mut last_sent: [[u8; 3]; 2] = [[0; 3]; 2];
+        let mut pulse_started: Option<Instant> = None;
 
         // Start with power rail cleanly OFF
         set_gpio_low_output(power_pin);
@@ -302,26 +385,34 @@ pub(crate) async fn run_led_driver(is_left: bool) {
         loop {
             let c0 = unpack_rgb(LOCAL_LED0.load(Ordering::Acquire));
             let c1 = unpack_rgb(LOCAL_LED1.load(Ordering::Acquire));
-            let target = [c0, c1];
-            let all_off = c0 == COLOR_OFF && c1 == COLOR_OFF;
+            // The charging lamp shows only while nothing else is lit
+            let lamp = if c0 == COLOR_OFF && c1 == COLOR_OFF {
+                charge_lamp_leds(&mut pulse_started)
+            } else {
+                pulse_started = None;
+                None
+            };
+            let target = lamp.unwrap_or([c0, c1]);
+            let all_off = target == [COLOR_OFF; 2];
 
             if !all_off {
                 if !rail_on {
                     set_gpio_high_output(power_pin);
                     rail_on = true;
                     Timer::after_millis(POWER_UP_SETTLE_MS).await;
-                    // Re-read in case color changed during rail startup
-                    let nc0 = unpack_rgb(LOCAL_LED0.load(Ordering::Acquire));
-                    let nc1 = unpack_rgb(LOCAL_LED1.load(Ordering::Acquire));
-                    send_ws2812_spim3(data_pin, [nc0, nc1]);
-                    last_sent = [nc0, nc1];
+                    // The LEDs power up dark. Start over in case the color changed during rail startup
+                    last_sent = [COLOR_OFF, COLOR_OFF];
                     continue;
                 }
                 if target != last_sent {
                     send_ws2812_spim3(data_pin, target);
                     last_sent = target;
                 }
-                LOCAL_LED_SIGNAL.wait().await;
+                if pulse_started.is_some() {
+                    let _ = select(LOCAL_LED_SIGNAL.wait(), Timer::after_millis(CHARGE_FRAME_MS)).await;
+                } else {
+                    LOCAL_LED_SIGNAL.wait().await;
+                }
             } else if PREWAKE_RAIL.swap(false, Ordering::AcqRel) && !rail_on {
                 // Warm up the WS2812 power rail during debounce/de-skew so modifier LEDs light instantly.
                 // With the rail already on, fall through instead: lit LEDs still need their OFF frame.
