@@ -1,4 +1,4 @@
-//! Decides what the charging lamp of one half shows, and the brightness curve of its slow pulse.
+//! Decides what the charging lamp of one half shows, and the colors of its illumination.
 //!
 //! The charger's status pin is unknown, so "charging" means that the cable supplies power and the
 //! battery voltage does not look full yet. Plain `core` code without hardware access, so it can be
@@ -15,12 +15,14 @@ const NO_RISE_MS: u64 = 45 * 60 * 1000;
 const FULL_SHOW_MS: u64 = 5_000;
 
 const PULSE_PERIOD_MS: u64 = 4_000;
+/// Once around the color wheel. Not a multiple of the pulse, so each round peaks at other colors.
+const HUE_PERIOD_MS: u64 = 18_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Lamp {
     Off = 0,
-    /// Pulse slowly
+    /// Pulse slowly in changing colors
     Charging = 1,
     /// Stay lit
     Full = 2,
@@ -76,17 +78,42 @@ impl ChargeMonitor {
     }
 }
 
-/// Brightness of the pulse, from 1 to `peak`, `elapsed_ms` after it started at its darkest point.
+/// Color of LED `led` (0 = inner, 1 = outer) while charging, `elapsed_ms` after the lamp came on.
+///
+/// Both LEDs pulse slowly while their hue drifts around the color wheel. The outer LED trails the
+/// inner one in brightness and hue, so the light seems to flow. `peak` is the brightest sum of the
+/// three channels.
+pub fn illumination(elapsed_ms: u64, led: usize, peak: u8) -> [u8; 3] {
+    let trail = led as u64;
+    // Start at the darkest point of the inner LED
+    let level = pulse_level(elapsed_ms + PULSE_PERIOD_MS - trail * PULSE_PERIOD_MS / 4, peak);
+    let hue = (elapsed_ms + HUE_PERIOD_MS - trail * HUE_PERIOD_MS / 6) % HUE_PERIOD_MS;
+    wheel((hue * 768 / HUE_PERIOD_MS) as u32).map(|share| ((share * level + 32768) / 65536) as u8)
+}
+
+/// Color wheel with 768 steps, starting at green. The three channels always add up to 256, which
+/// keeps the brightness steadier than HSV does.
+fn wheel(step: u32) -> [u32; 3] {
+    let up = step % 256;
+    let down = 256 - up;
+    match step / 256 {
+        0 => [0, down, up],
+        1 => [up, 0, down],
+        _ => [down, up, 0],
+    }
+}
+
+/// Brightness of the pulse in 1/256 levels, from 1 level to `peak` levels.
 ///
 /// It never reaches 0: at such low levels the step between off and 1 would look like blinking.
-pub fn pulse_level(elapsed_ms: u64, peak: u8) -> u8 {
+fn pulse_level(elapsed_ms: u64, peak: u8) -> u32 {
     let half = PULSE_PERIOD_MS / 2;
     let t = elapsed_ms % PULSE_PERIOD_MS;
     let x = (if t < half { t } else { PULSE_PERIOD_MS - t } * 256 / half) as u32;
     // Ease in and out, then square it because the eye is more sensitive to changes in dim light
     let eased = x * x * (768 - 2 * x) / 65536;
     let span = peak.max(1) as u32 - 1;
-    (1 + (eased * eased * span + 32768) / 65536) as u8
+    256 + eased * eased / 256 * span
 }
 
 #[cfg(test)]
@@ -168,17 +195,28 @@ mod tests {
     }
 
     #[test]
-    fn pulse_is_smooth_and_never_dark() {
-        for peak in [1, 3, 16, 32] {
-            assert_eq!(pulse_level(0, peak), 1);
-            assert_eq!(pulse_level(PULSE_PERIOD_MS / 2, peak), peak);
-            let mut last = 1;
-            for t in (0..3 * PULSE_PERIOD_MS).step_by(40) {
-                let level = pulse_level(t, peak);
-                assert!((1..=peak).contains(&level));
-                assert!(level.abs_diff(last) <= 2, "{t}: {last} -> {level}");
-                last = level;
+    fn illumination_is_smooth_and_never_dark() {
+        for peak in [3, 8, 20, 40] {
+            for led in 0..2 {
+                let mut last = illumination(0, led, peak);
+                for t in (0..2 * HUE_PERIOD_MS).step_by(40) {
+                    let color = illumination(t, led, peak);
+                    let sum: u32 = color.iter().map(|&c| c as u32).sum();
+                    assert!(sum >= 1 && sum <= peak as u32 + 1, "{t}: {color:?}");
+                    for (a, b) in color.iter().zip(last) {
+                        assert!(a.abs_diff(b) <= 2, "{t}: {last:?} -> {color:?}");
+                    }
+                    last = color;
+                }
             }
+        }
+    }
+
+    #[test]
+    fn illumination_visits_every_color() {
+        for channel in 0..3 {
+            let strongest = (0..2 * HUE_PERIOD_MS).step_by(40).map(|t| illumination(t, 0, 20)[channel]).max();
+            assert!(strongest >= Some(14), "{channel}: {strongest:?}");
         }
     }
 }

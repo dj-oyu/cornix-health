@@ -9,7 +9,7 @@
 //! 1. BT profile switch (2.5s): 4-LED slot bar (selected slot bright cyan, other 3 dim suspend blue)
 //! 2. USB connected     (2.0s): subtle emerald-cyan pulse across all 4 LEDs
 //! 3. Live modifiers          : LED0=Shift (amber), LED1=Ctrl (red), LED2=Alt (green), LED3=GUI (purple)
-//! 4. Charging                : each half pulses its inner LED dim green by itself (see `charge`)
+//! 4. Charging                : each half pulses its 2 LEDs in changing colors by itself (see `charge`)
 //! 5. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 2.0s idle.
 //!
 //! WS2812 chips draw current even when dark, so on battery the rail is powered only while an LED is
@@ -25,7 +25,7 @@ use embassy_time::{Duration, Instant, Timer};
 use crate::RawMutex;
 #[cfg(feature = "_nrf_ble")]
 use crate::charge::ChargeMonitor;
-use crate::charge::{Lamp, pulse_level};
+use crate::charge::{Lamp, illumination};
 
 const LEFT_DATA_PIN: u8 = 24;
 const LEFT_POWER_PIN: u8 = 13;
@@ -49,8 +49,8 @@ const COLOR_BT_ACTIVE: [u8; 3] = [0, 20, 32];
 const COLOR_BT_INACTIVE: [u8; 3] = [2, 2, 6];
 const COLOR_BT_OVERFLOW: [u8; 3] = [6, 4, 10];
 
-/// Brightest point of the charging pulse, at the default brightness
-const CHARGE_PEAK_LEVEL: u8 = 16;
+/// Brightest point of the charging lamp, at the default brightness
+const CHARGE_PEAK_LEVEL: u8 = 20;
 const CHARGE_FRAME_MS: u64 = 40;
 const CHARGE_POLL_MS: u64 = 2_000;
 
@@ -72,6 +72,8 @@ pub const LED_FLAG_MOD: u8 = 0x04;
 pub const LED_FLAGS_ALL: u8 = LED_FLAG_BT | LED_FLAG_USB | LED_FLAG_MOD;
 
 static LED_BRIGHTNESS: AtomicU8 = AtomicU8::new(50);
+/// Brightness of the charging lamp alone, 0..=100. `LED_BRIGHTNESS` does not affect it.
+static CHARGE_BRIGHTNESS: AtomicU8 = AtomicU8::new(50);
 static LED_FLAGS: AtomicU8 = AtomicU8::new(LED_FLAGS_ALL);
 
 // Packed local LEDs for the hardware task: (r0<<16)|(g0<<8)|b0 and (r1<<16)|(g1<<8)|b1
@@ -100,7 +102,7 @@ static RIGHT_LED0: AtomicU32 = AtomicU32::new(0);
 static RIGHT_LED1: AtomicU32 = AtomicU32::new(0);
 pub(crate) static PERIPHERAL_LED_SIGNAL: Signal<RawMutex, ()> = Signal::new();
 
-static BRIGHTNESS_CHANGED: AtomicBool = AtomicBool::new(false);
+static CHARGE_BRIGHTNESS_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// Latest battery ADC reading of this half, 0 while unknown
 static BATTERY_ADC: AtomicU16 = AtomicU16::new(0);
@@ -130,25 +132,27 @@ pub(crate) fn get_flags() -> u8 {
 pub(crate) fn set_config(brightness: u8, flags: u8) {
     let b = brightness.min(100);
     let f = flags & LED_FLAGS_ALL;
-    let old = LED_BRIGHTNESS.swap(b, Ordering::AcqRel);
+    LED_BRIGHTNESS.store(b, Ordering::Release);
     LED_FLAGS.store(f, Ordering::Release);
-    if old != b {
-        BRIGHTNESS_CHANGED.store(true, Ordering::Release);
-        PERIPHERAL_LED_SIGNAL.signal(());
-        LOCAL_LED_SIGNAL.signal(());
-    }
     CENTRAL_STATE_SIGNAL.signal(());
 }
 
-/// Whether the brightness still has to be sent to the right half.
-pub(crate) fn take_brightness_changed() -> bool {
-    BRIGHTNESS_CHANGED.swap(false, Ordering::AcqRel)
+pub(crate) fn get_charge_brightness() -> u8 {
+    CHARGE_BRIGHTNESS.load(Ordering::Acquire)
 }
 
-/// Right half only: follow the brightness configured on the left half.
-pub(crate) fn set_brightness_from_central(brightness: u8) {
-    LED_BRIGHTNESS.store(brightness.min(100), Ordering::Release);
-    LOCAL_LED_SIGNAL.signal(());
+pub(crate) fn set_charge_brightness(brightness: u8) {
+    let b = brightness.min(100);
+    if CHARGE_BRIGHTNESS.swap(b, Ordering::AcqRel) != b {
+        CHARGE_BRIGHTNESS_CHANGED.store(true, Ordering::Release);
+        PERIPHERAL_LED_SIGNAL.signal(());
+        LOCAL_LED_SIGNAL.signal(());
+    }
+}
+
+/// Whether the brightness of the charging lamp still has to be sent to the right half.
+pub(crate) fn take_charge_brightness_changed() -> bool {
+    CHARGE_BRIGHTNESS_CHANGED.swap(false, Ordering::AcqRel)
 }
 
 pub(crate) fn set_battery_adc(val: u16) {
@@ -177,20 +181,20 @@ async fn watch_charging() {
 /// Colors of the charging lamp, `None` if it is off. `started` is when the pulse began.
 fn charge_lamp_leds(started: &mut Option<Instant>) -> Option<[[u8; 3]; 2]> {
     let lamp = CHARGE_LAMP.load(Ordering::Acquire);
-    let brightness = LED_BRIGHTNESS.load(Ordering::Acquire);
+    let brightness = get_charge_brightness();
     if lamp == Lamp::Off as u8 || brightness == 0 {
         *started = None;
         return None;
     }
     // Below 3 levels there would be no visible pulse
     let peak = (CHARGE_PEAK_LEVEL as u16 * brightness as u16 / 50).max(3) as u8;
-    let level = if lamp == Lamp::Full as u8 {
-        peak
-    } else {
-        pulse_level(started.get_or_insert_with(Instant::now).elapsed().as_millis(), peak)
-    };
     // The first LED of either chain is the inner one
-    Some([[0, level, level / 4], COLOR_OFF])
+    if lamp == Lamp::Full as u8 {
+        *started = None;
+        return Some([[0, peak, peak / 4], COLOR_OFF]);
+    }
+    let elapsed = started.get_or_insert_with(Instant::now).elapsed().as_millis();
+    Some([0, 1].map(|led| illumination(elapsed, led, peak)))
 }
 
 fn scale_rgb(c: [u8; 3], brightness: u8) -> [u8; 3] {

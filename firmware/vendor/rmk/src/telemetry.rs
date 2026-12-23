@@ -463,6 +463,10 @@ pub(crate) fn handle_command(req: &[u8]) -> [u8; 32] {
         CMD_SET_LED_CONFIG => {
             if let (Some(&brightness), Some(&flags)) = (req.get(2), req.get(3)) {
                 crate::cornix_led::set_config(brightness, flags);
+                // Optional charging lamp brightness + 1. 0 keeps it, as sent by older apps.
+                if let Some(b) = req.get(5).and_then(|b| b.checked_sub(1)) {
+                    crate::cornix_led::set_charge_brightness(b);
+                }
                 // Optional preview trigger: 1 = USB flash, 2 = BT slot bar
                 match req.get(4).copied().unwrap_or(0) {
                     1 => crate::cornix_led::notify_usb_connected(),

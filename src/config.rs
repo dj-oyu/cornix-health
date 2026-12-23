@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub low_battery_threshold: u8,
     pub central_delay_ms: u8,
     pub led_brightness: u8,
+    /// Brightness of the charging lamp alone (0..=100)
+    pub charge_brightness: u8,
     /// Bitmask: bit0=BT switch, bit1=USB connect, bit2=Modifiers
     pub led_flags: u8,
 }
@@ -47,6 +49,7 @@ impl Default for AppConfig {
             low_battery_threshold: 20,
             central_delay_ms: 5,
             led_brightness: 50,
+            charge_brightness: 50,
             led_flags: 0x07,
         }
     }
@@ -117,6 +120,10 @@ impl AppConfig {
                 if let Ok(b) = val.parse::<u8>() {
                     cfg.led_brightness = b.min(100);
                 }
+            } else if key == "charge_brightness" {
+                if let Ok(b) = val.parse::<u8>() {
+                    cfg.charge_brightness = b.min(100);
+                }
             } else if key == "led_flags" {
                 if let Ok(f) = val.parse::<u8>() {
                     cfg.led_flags = f & 0x07;
@@ -151,6 +158,7 @@ impl AppConfig {
         ));
         out.push_str(&format!("central_delay_ms={}\n", self.central_delay_ms));
         out.push_str(&format!("led_brightness={}\n", self.led_brightness));
+        out.push_str(&format!("charge_brightness={}\n", self.charge_brightness));
         out.push_str(&format!("led_flags={}\n", self.led_flags));
         fs::write(&path, out).map_err(|e| e.to_string())
     }

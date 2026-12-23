@@ -179,6 +179,7 @@ enum Message {
     TestNotify,
     SetCentralDelay(u8),
     SetLedBrightness(u8),
+    SetChargeBrightness(u8),
     ToggleLedFlag(u8),
     PreviewLed(u8),
     Quit,
@@ -187,7 +188,7 @@ enum Message {
 impl App {
     fn main_window_settings(editing_layers: bool) -> window::Settings {
         window::Settings {
-            size: Size::new(455.0, if editing_layers { 925.0 } else { 745.0 }),
+            size: Size::new(455.0, if editing_layers { 953.0 } else { 773.0 }),
             exit_on_close_request: false,
             icon: icon::window_icon(),
             ..Default::default()
@@ -282,6 +283,16 @@ impl App {
             Ok(()) => Some(ok_msg.to_string()),
             Err(e) => Some(format!("保存失敗: {e}")),
         };
+    }
+
+    /// Send all LED settings. `preview`: 0=none, 1=USB, 2=BT
+    fn send_led_config(&self, preview: u8) {
+        self.hid_client.send(HidCommand::SetLedConfig {
+            brightness: self.config.led_brightness,
+            flags: self.config.led_flags,
+            preview,
+            charge_brightness: self.config.charge_brightness,
+        });
     }
 
     fn check_low_battery_alerts(&mut self) {
@@ -458,7 +469,7 @@ impl App {
             Message::ToggleEditLayers => {
                 self.editing_layers = !self.editing_layers;
                 if let Some(id) = self.main_window {
-                    let h = if self.editing_layers { 925.0 } else { 745.0 };
+                    let h = if self.editing_layers { 953.0 } else { 773.0 };
                     window::resize(id, Size::new(455.0, h))
                 } else {
                     Task::none()
@@ -497,30 +508,27 @@ impl App {
                 if self.config.led_brightness != b {
                     self.config.led_brightness = b;
                     let _ = self.config.save();
-                    self.hid_client.send(HidCommand::SetLedConfig {
-                        brightness: self.config.led_brightness,
-                        flags: self.config.led_flags,
-                        preview: 0,
-                    });
+                    self.send_led_config(0);
+                }
+                Task::none()
+            }
+            Message::SetChargeBrightness(val) => {
+                let b = val.min(100);
+                if self.config.charge_brightness != b {
+                    self.config.charge_brightness = b;
+                    let _ = self.config.save();
+                    self.send_led_config(0);
                 }
                 Task::none()
             }
             Message::ToggleLedFlag(bit) => {
                 self.config.led_flags ^= bit;
                 self.save_config("LED 設定を保存しました");
-                self.hid_client.send(HidCommand::SetLedConfig {
-                    brightness: self.config.led_brightness,
-                    flags: self.config.led_flags,
-                    preview: 0,
-                });
+                self.send_led_config(0);
                 Task::none()
             }
             Message::PreviewLed(mode) => {
-                self.hid_client.send(HidCommand::SetLedConfig {
-                    brightness: self.config.led_brightness,
-                    flags: self.config.led_flags,
-                    preview: mode,
-                });
+                self.send_led_config(mode);
                 Task::none()
             }
             Message::TestNotify => {
@@ -554,11 +562,7 @@ impl App {
                             }
                             // Auto-sync saved LED & de-skew settings whenever keyboard connects
                             self.hid_client.send(HidCommand::SetCentralDelayMs(self.config.central_delay_ms));
-                            self.hid_client.send(HidCommand::SetLedConfig {
-                                brightness: self.config.led_brightness,
-                                flags: self.config.led_flags,
-                                preview: 0,
-                            });
+                            self.send_led_config(0);
                             tray_dirty = true;
                         }
                         HidEvent::Disconnected => {
@@ -1178,6 +1182,7 @@ impl App {
         // LED Settings Card
         let led_b = self.config.led_brightness;
         let led_f = self.config.led_flags;
+        let charge_b = self.config.charge_brightness;
         let led_card = card(
             column![
                 row![
@@ -1198,6 +1203,15 @@ impl App {
                     mode_button("USB試灯", false, self.hid_connected, Message::PreviewLed(1)),
                 ]
                 .spacing(5)
+                .align_y(Alignment::Center),
+                row![
+                    text("充電ランプ").size(12).color(COLOR_MUTED),
+                    slider(0.0..=100.0, charge_b as f32, |v| Message::SetChargeBrightness(v.round() as u8))
+                        .step(5.0_f32)
+                        .width(Length::Fill),
+                    text(format!("光量 {charge_b}%")).size(11).color(if charge_b > 0 { COLOR_BLUE } else { COLOR_MUTED }),
+                ]
+                .spacing(8)
                 .align_y(Alignment::Center),
             ]
             .spacing(7),
