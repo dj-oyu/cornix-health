@@ -91,11 +91,13 @@ pub enum HidCommand {
     SetConnectionType(u8),
     /// Left-half (central) de-skew delay in ms (0..=20)
     SetCentralDelayMs(u8),
-    /// LED brightness (0..=100), feature flags (bit0=BT, bit1=USB, bit2=MOD), preview (0=none, 1=USB, 2=BT)
+    /// LED brightness (0..=100), feature flags (bit0=BT, bit1=USB, bit2=MOD), preview (0=none, 1=USB, 2=BT),
+    /// charging lamp brightness (0..=100, needs health-0.16)
     SetLedConfig {
         brightness: u8,
         flags: u8,
         preview: u8,
+        charge_brightness: u8,
     },
     /// Read the Tap Dance timing histograms, optionally clearing them first
     ReadTapStats { clear: bool },
@@ -387,6 +389,7 @@ fn send_cmd(dev: &HidDevice, cmd: HidCommand) -> Result<(), hidapi::HidError> {
             brightness,
             flags,
             preview,
+            charge_brightness,
         } => write_packet(
             dev,
             &[
@@ -395,6 +398,7 @@ fn send_cmd(dev: &HidDevice, cmd: HidCommand) -> Result<(), hidapi::HidError> {
                 brightness.min(100),
                 flags & 0x07,
                 preview,
+                charge_brightness.min(100) + 1, // 0 means "unchanged"
             ],
         ),
         HidCommand::ReadTapStats { .. } => Ok(()), // needs replies: handled by the worker loop

@@ -52,4 +52,6 @@ pub(crate) enum SplitMessage {
         /// Microseconds after the start of that connection event
         offset_us: i32,
     },
+    /// Brightness (0..=100) of the charging lamp, which the peripheral drives by itself
+    ChargeBrightness(u8),
 }

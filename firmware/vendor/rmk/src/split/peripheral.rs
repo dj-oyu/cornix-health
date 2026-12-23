@@ -152,6 +152,9 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         SplitMessage::LedStatus(rgb6) => {
                             crate::cornix_led::set_local_leds(rgb6);
                         }
+                        SplitMessage::ChargeBrightness(brightness) => {
+                            crate::cornix_led::set_charge_brightness(brightness);
+                        }
                         _ => (),
                     },
                     Err(e) => {

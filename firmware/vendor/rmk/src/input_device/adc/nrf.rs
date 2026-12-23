@@ -119,7 +119,9 @@ impl<'a, const PIN_NUM: usize, const EVENT_NUM: usize> InputDevice for NrfAdc<'a
                 Event::Joystick(e)
             }
             AnalogEventType::Battery => {
-                let e = Event::Battery(buf[self.channel_state as usize] as u16);
+                let val = buf[self.channel_state as usize] as u16;
+                crate::cornix_led::set_battery_adc(val);
+                let e = Event::Battery(val);
                 self.channel_state += 1;
                 e
             }
