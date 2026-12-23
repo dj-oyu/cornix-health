@@ -9,7 +9,7 @@
 //! 1. BT profile switch (2.5s): 4-LED slot bar (selected slot bright cyan, other 3 dim suspend blue)
 //! 2. USB connected     (2.0s): subtle emerald-cyan pulse across all 4 LEDs
 //! 3. Live modifiers          : LED0=Shift (amber), LED1=Ctrl (red), LED2=Alt (green), LED3=GUI (purple)
-//! 4. Charging                : each half pulses its 2 LEDs in changing colors by itself (see `charge`)
+//! 4. Charging                : each half pulses its 2 LEDs by itself, in changing colors or green when full (see `charge`)
 //! 5. Idle                    : all LEDs OFF; EXT_POWER rail cuts off after 2.0s idle.
 //!
 //! WS2812 chips draw current even when dark, so on battery the rail is powered only while an LED is
@@ -25,7 +25,7 @@ use embassy_time::{Duration, Instant, Timer};
 use crate::RawMutex;
 #[cfg(feature = "_nrf_ble")]
 use crate::charge::ChargeMonitor;
-use crate::charge::{Lamp, illumination};
+use crate::charge::{Lamp, full_glow, illumination};
 
 const LEFT_DATA_PIN: u8 = 24;
 const LEFT_POWER_PIN: u8 = 13;
@@ -188,12 +188,11 @@ fn charge_lamp_leds(started: &mut Option<Instant>) -> Option<[[u8; 3]; 2]> {
     }
     // Below 3 levels there would be no visible pulse
     let peak = (CHARGE_PEAK_LEVEL as u16 * brightness as u16 / 50).max(3) as u8;
-    // The first LED of either chain is the inner one
-    if lamp == Lamp::Full as u8 {
-        *started = None;
-        return Some([[0, peak, peak / 4], COLOR_OFF]);
-    }
     let elapsed = started.get_or_insert_with(Instant::now).elapsed().as_millis();
+    if lamp == Lamp::Full as u8 {
+        return Some([full_glow(elapsed, peak); 2]);
+    }
+    // The first LED of either chain is the inner one
     Some([0, 1].map(|led| illumination(elapsed, led, peak)))
 }
 

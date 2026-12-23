@@ -11,10 +11,9 @@ const FULL_MIN_MV: u32 = 4050;
 /// ...and has not risen by `RISE_MV` for `NO_RISE_MS`.
 const RISE_MV: u32 = 10;
 const NO_RISE_MS: u64 = 45 * 60 * 1000;
-/// How long the lamp stays lit to tell that the battery is full
-const FULL_SHOW_MS: u64 = 5_000;
 
 const PULSE_PERIOD_MS: u64 = 4_000;
+const FULL_PULSE_PERIOD_MS: u64 = 8_000;
 /// Once around the color wheel. Not a multiple of the pulse, so each round peaks at other colors.
 const HUE_PERIOD_MS: u64 = 18_000;
 
@@ -24,7 +23,7 @@ pub enum Lamp {
     Off = 0,
     /// Pulse slowly in changing colors
     Charging = 1,
-    /// Stay lit
+    /// Pulse in green only, at half the speed, until the cable is unplugged
     Full = 2,
 }
 
@@ -36,7 +35,7 @@ pub struct ChargeMonitor {
     /// Highest voltage since the cable was plugged in, and when it was reached
     peak_mv: u32,
     peak_at: u64,
-    full_at: Option<u64>,
+    full: bool,
 }
 
 impl ChargeMonitor {
@@ -47,7 +46,7 @@ impl ChargeMonitor {
             self.plugged = plugged;
             self.peak_mv = 0;
             self.peak_at = now_ms;
-            self.full_at = (plugged && before_mv >= RESTING_FULL_MV).then_some(now_ms);
+            self.full = plugged && before_mv >= RESTING_FULL_MV;
             // The charger shifts the voltage at once, so start the average over
             self.voltage = 0;
         }
@@ -67,14 +66,10 @@ impl ChargeMonitor {
         if mv >= self.peak_mv + RISE_MV {
             self.peak_mv = mv;
             self.peak_at = now_ms;
-        } else if self.full_at.is_none() && mv >= FULL_MIN_MV && now_ms - self.peak_at >= NO_RISE_MS {
-            self.full_at = Some(now_ms);
+        } else if mv >= FULL_MIN_MV && now_ms - self.peak_at >= NO_RISE_MS {
+            self.full = true;
         }
-        match self.full_at {
-            None => Lamp::Charging,
-            Some(at) if now_ms - at < FULL_SHOW_MS => Lamp::Full,
-            Some(_) => Lamp::Off,
-        }
+        if self.full { Lamp::Full } else { Lamp::Charging }
     }
 }
 
@@ -86,9 +81,22 @@ impl ChargeMonitor {
 pub fn illumination(elapsed_ms: u64, led: usize, peak: u8) -> [u8; 3] {
     let trail = led as u64;
     // Start at the darkest point of the inner LED
-    let level = pulse_level(elapsed_ms + PULSE_PERIOD_MS - trail * PULSE_PERIOD_MS / 4, peak);
+    let level = pulse_level(
+        elapsed_ms + PULSE_PERIOD_MS - trail * PULSE_PERIOD_MS / 4,
+        PULSE_PERIOD_MS,
+        peak,
+    );
     let hue = (elapsed_ms + HUE_PERIOD_MS - trail * HUE_PERIOD_MS / 6) % HUE_PERIOD_MS;
     wheel((hue * 768 / HUE_PERIOD_MS) as u32).map(|share| ((share * level + 32768) / 65536) as u8)
+}
+
+/// Color of both LEDs while the battery is full: green without any drift, pulsing together and slower.
+pub fn full_glow(elapsed_ms: u64, peak: u8) -> [u8; 3] {
+    [
+        0,
+        ((pulse_level(elapsed_ms, FULL_PULSE_PERIOD_MS, peak) + 128) / 256) as u8,
+        0,
+    ]
 }
 
 /// Color wheel with 768 steps, starting at green. The three channels always add up to 256, which
@@ -106,10 +114,10 @@ fn wheel(step: u32) -> [u32; 3] {
 /// Brightness of the pulse in 1/256 levels, from 1 level to `peak` levels.
 ///
 /// It never reaches 0: at such low levels the step between off and 1 would look like blinking.
-fn pulse_level(elapsed_ms: u64, peak: u8) -> u32 {
-    let half = PULSE_PERIOD_MS / 2;
-    let t = elapsed_ms % PULSE_PERIOD_MS;
-    let x = (if t < half { t } else { PULSE_PERIOD_MS - t } * 256 / half) as u32;
+fn pulse_level(elapsed_ms: u64, period_ms: u64, peak: u8) -> u32 {
+    let half = period_ms / 2;
+    let t = elapsed_ms % period_ms;
+    let x = (if t < half { t } else { period_ms - t } * 256 / half) as u32;
     // Ease in and out, then square it because the eye is more sensitive to changes in dim light
     let eased = x * x * (768 - 2 * x) / 65536;
     let span = peak.max(1) as u32 - 1;
@@ -155,12 +163,14 @@ mod tests {
     }
 
     #[test]
-    fn lit_for_a_moment_when_full_then_off() {
+    fn full_stays_until_unplugged() {
         let mut m = ChargeMonitor::default();
         let done = charge_until_done(&mut m, 0, 2 * HOUR, |_| 4190).unwrap();
         assert_eq!(m.update(done + STEP, true, 4190), Lamp::Full);
-        assert_eq!(m.update(done + FULL_SHOW_MS, true, 4190), Lamp::Off);
-        assert_eq!(m.update(done + HOUR, true, 4190), Lamp::Off);
+        // Also when the charger stops and the voltage sags or rises again
+        assert_eq!(m.update(done + HOUR, true, 4040), Lamp::Full);
+        assert_eq!(m.update(done + 2 * HOUR, true, 4250), Lamp::Full);
+        assert_eq!(m.update(done + 3 * HOUR, false, 4150), Lamp::Off);
     }
 
     #[test]
@@ -174,7 +184,6 @@ mod tests {
         let mut m = ChargeMonitor::default();
         m.update(0, false, 4160);
         assert_eq!(m.update(STEP, true, 4190), Lamp::Full);
-        assert_eq!(m.update(STEP + FULL_SHOW_MS, true, 4190), Lamp::Off);
     }
 
     #[test]
@@ -213,9 +222,26 @@ mod tests {
     }
 
     #[test]
+    fn full_glow_is_smooth_and_only_green() {
+        for peak in [3, 8, 20, 40] {
+            let mut last = 1;
+            for t in (0..2 * FULL_PULSE_PERIOD_MS).step_by(40) {
+                let [r, g, b] = full_glow(t, peak);
+                assert!(r == 0 && b == 0 && (1..=peak).contains(&g));
+                assert!(g.abs_diff(last) <= 1, "{t}: {last} -> {g}");
+                last = g;
+            }
+            assert_eq!(full_glow(FULL_PULSE_PERIOD_MS / 2, peak), [0, peak, 0]);
+        }
+    }
+
+    #[test]
     fn illumination_visits_every_color() {
         for channel in 0..3 {
-            let strongest = (0..2 * HUE_PERIOD_MS).step_by(40).map(|t| illumination(t, 0, 20)[channel]).max();
+            let strongest = (0..2 * HUE_PERIOD_MS)
+                .step_by(40)
+                .map(|t| illumination(t, 0, 20)[channel])
+                .max();
             assert!(strongest >= Some(14), "{channel}: {strongest:?}");
         }
     }
